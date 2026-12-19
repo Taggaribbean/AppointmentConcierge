@@ -755,12 +755,26 @@ const SUPPLY_SIDE_TERMS = [
   "corso con attestato",
   "videocorso",
   "certificazione",
+  // Segnali di scuole/enti di formazione (falso positivo BVM "Corsi Formazione…").
+  "corsi formazione",
+  "corso formazione",
+  "corsi di formazione",
+  "corso di formazione",
+  "formazione professionale",
+  "iscriviti al corso",
+  "iscrizione al corso",
+  "programma del corso",
+  "costo del corso",
+  "prezzo del corso",
   "€",
 ];
 
 /** Segnali di vendita nell'URL (pagine corso/catalogo/iscrizione di una scuola). */
 const SUPPLY_SIDE_URL_HINTS = [
   "/cors",
+  "/corsi/",
+  "/corso-",
+  "/corso/",
   "catalogo",
   "academy",
   "accademia",
@@ -878,6 +892,192 @@ export async function refineWithLlm(
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Modello per la ricerca web: riscrittura lato-domanda, filtro buyer, risposta
+// ---------------------------------------------------------------------------
+// OPENAI_API_KEY è ora attiva in produzione. Il modello serve a: (1) riformulare
+// una domanda/descrizione in 2-4 ricerche lato-domanda, (2) tenere solo i
+// risultati buyer, (3) scrivere la risposta in italiano sui risultati tenuti.
+// Tutto NON bloccante: chiave assente, errore o timeout → null e valgono le
+// euristiche.
+
+/** Timeout (ms) per la riscrittura della domanda in ricerche. */
+export const LLM_REWRITE_TIMEOUT_MS = 7000;
+/** Timeout (ms) per la classificazione buyer/seller dei risultati web. */
+export const LLM_CLASSIFY_TIMEOUT_MS = 8000;
+/** Timeout (ms) per la risposta in italiano. */
+export const LLM_ANSWER_TIMEOUT_MS = 7000;
+
+/** Messaggio mostrato quando il filtro non lascia nessuna richiesta. */
+export const NO_DEMAND_ANSWER =
+  "Nessuna richiesta trovata: i risultati erano tutti venditori di corsi (scuole, academy, cataloghi). Prova a riformulare la domanda o a ripetere la ricerca più tardi.";
+
+interface LlmEnv {
+  key: string;
+  base: string;
+  model: string;
+}
+
+function llmEnv(): LlmEnv | null {
+  const key = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
+  if (!key) return null;
+  if (process.env.STUDIO_LEADS_LLM === "0") return null;
+  const base = (process.env.LLM_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
+  const model = process.env.LLM_MODEL || process.env.OPENAI_MODEL || "gpt-4o-mini";
+  return { key, base, model };
+}
+
+/** Una chiamata chat/completions che ritorna un oggetto JSON, o null. Mai lancia. */
+async function llmJsonObject(
+  system: string,
+  user: string,
+  timeoutMs: number,
+): Promise<Record<string, unknown> | null> {
+  const cfg = llmEnv();
+  if (!cfg) return null;
+  try {
+    const res = await fetch(`${cfg.base}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${cfg.key}` },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    const content = data.choices?.[0]?.message?.content;
+    if (!content) return null;
+    const parsed = JSON.parse(content) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Riscrive una domanda/descrizione in 2-4 query brevi in italiano che trovano
+ * pagine di RICHIESTA (chi cerca/consiglia un corso), includendo la località e le
+ * istruzioni del titolare come criterio. Ritorna null se il modello non c'è o
+ * non risponde in modo valido: in quel caso resta la domanda letterale.
+ */
+export async function rewriteDemandQueries(
+  keyword: string,
+  opts: { location?: string | null; instructions?: string | null } = {},
+): Promise<string[] | null> {
+  if (!llmEnv()) return null;
+  const location = (opts.location ?? "").trim();
+  const instr = normalizeLeadInstructions(opts.instructions);
+  const system =
+    "Prepara ricerche web per trovare DOMANDA (persone o aziende che CERCANO un corso o " +
+    "servizio), non offerta (scuole, academy, enti di formazione, cataloghi). Trasforma la " +
+    "richiesta in 2-4 query brevi in italiano (max 12 parole ciascuna) che troverebbero " +
+    "pagine di RICHIESTA: post, forum, gruppi, annunci di chi cerca o chiede consigli " +
+    '(es. "cerco corso extension ciglia Milano", "vorrei imparare extension ciglia Milano", ' +
+    '"dove posso fare corso lash Milano", "consigli corso extension ciglia"). Evita parole da ' +
+    "catalogo/offerta (catalogo, iscrizione, prezzi, academy, recensione scuola). " +
+    'Rispondi SOLO con JSON: {"queries": ["...", "..."]}.';
+  const user = JSON.stringify({
+    richiesta: keyword,
+    localita: location || null,
+    criteri: instr || null,
+  });
+  const parsed = await llmJsonObject(system, user, LLM_REWRITE_TIMEOUT_MS);
+  const raw = parsed?.queries;
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  for (const q of raw) {
+    if (typeof q !== "string") continue;
+    let s = cleanAdText(q).replace(/\s+/g, " ").trim().slice(0, TAVILY_QUERY_MAX).trim();
+    if (!s) continue;
+    if (location && !norm(s).includes(norm(location))) {
+      s = `${s} ${location}`.slice(0, TAVILY_QUERY_MAX).trim();
+    }
+    if (out.some((x) => x.toLowerCase() === s.toLowerCase())) continue;
+    out.push(s);
+    if (out.length >= 4) break;
+  }
+  return out.length >= 2 ? out : null;
+}
+
+/**
+ * Chiede al modello di tenere, tra i risultati web, SOLO le richieste di privati
+ * o aziende che cercano (buyer) secondo le istruzioni, scartando scuole, academy,
+ * cataloghi e pagine prezzo. Ritorna un verdetto per risultato, o null (euristiche).
+ */
+export async function classifyWebResultsWithLlm(
+  results: { title: string; url: string; content: string | null }[],
+  instructions?: string | null,
+): Promise<boolean[] | null> {
+  if (!results.length || !llmEnv()) return null;
+  const instr = normalizeLeadInstructions(instructions);
+  const system =
+    "Sei un classificatore di risultati web. Per ognuno decidi se è una RICHIESTA di un " +
+    "privato o di un'azienda che CERCA un corso/servizio (buyer: annunci \"cerco...\", " +
+    "\"vorrei...\", domande su forum, post di chi chiede consigli) oppure l'OFFERTA di chi " +
+    "vende (seller: scuole, academy, enti di formazione, cataloghi di corsi, pagine " +
+    "prezzo/iscrizione, recensioni di scuole). Tieni SOLO i buyer. " +
+    'Rispondi SOLO con JSON: {"keep": [indici dei risultati buyer]}.' +
+    (instr ? `\nCriteri del titolare (seguili come regola): "${instr}"` : "");
+  const out: boolean[] = [];
+  for (let off = 0; off < results.length; off += 20) {
+    const chunk = results.slice(off, off + 20);
+    const payload = chunk.map((r, i) => ({
+      i,
+      titolo: r.title,
+      url: r.url,
+      testo: (r.content ?? "").slice(0, 400),
+    }));
+    const parsed = await llmJsonObject(system, JSON.stringify(payload), LLM_CLASSIFY_TIMEOUT_MS);
+    if (!parsed || !Array.isArray(parsed.keep)) return null;
+    const keepSet = new Set(
+      parsed.keep.filter((n): n is number => typeof n === "number" && Number.isInteger(n)),
+    );
+    for (let i = 0; i < chunk.length; i++) out.push(keepSet.has(i));
+  }
+  return out;
+}
+
+/**
+ * Scrive in italiano, sui soli risultati TENUTI, una risposta breve e utile per
+ * il titolare (cosa cercano le persone/aziende trovate). Null se il modello non
+ * c'è o fallisce.
+ */
+export async function buildWebAnswer(
+  keyword: string,
+  kept: { title: string; url: string; content: string | null }[],
+  instructions?: string | null,
+): Promise<string | null> {
+  if (!kept.length || !llmEnv()) return null;
+  const instr = normalizeLeadInstructions(instructions);
+  const system =
+    "Scrivi in italiano una risposta breve (max 90 parole) per il titolare di uno studio: " +
+    "riassumi cosa CERCANO le persone/aziende trovate (le lead), citando solo i risultati " +
+    "forniti. Non elencare scuole, academy o corsi in vendita. Se i risultati non contengono " +
+    'richieste, dillo. Rispondi SOLO con JSON: {"answer": "..."}.' +
+    (instr ? `\nCriteri del titolare: "${instr}"` : "");
+  const payload = kept.slice(0, 10).map((r) => ({
+    titolo: r.title,
+    url: r.url,
+    testo: (r.content ?? "").slice(0, 300),
+  }));
+  const parsed = await llmJsonObject(
+    system,
+    JSON.stringify({ domanda: keyword, risultati: payload }),
+    LLM_ANSWER_TIMEOUT_MS,
+  );
+  const a = typeof parsed?.answer === "string" ? cleanAdText(parsed.answer).replace(/\s+/g, " ").trim() : "";
+  return a ? a.slice(0, 1200) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,6 +1384,12 @@ export interface TavilyOutcome {
   queriesCapped: boolean;
   /** Risposte dirette di Tavily (domande/descrizioni). */
   answers: TavilyAnswer[];
+  /** Query lato-domanda prodotte dal modello (0 = domanda letterale). */
+  rewrittenQueries: number;
+  /** true se il modello ha classificato i risultati web. */
+  llmUsed: boolean;
+  /** Risultati web scartati dal modello perché vendono corsi. */
+  llmDropped: number;
   error?: string;
 }
 
@@ -1217,22 +1423,75 @@ export async function searchTavilyLeads(
     queriesRun: 0,
     queriesCapped: false,
     answers: [] as TavilyAnswer[],
+    rewrittenQueries: 0,
+    llmUsed: false,
+    llmDropped: 0,
   };
   if (!planned.length) return emptyOutcome;
   const plan = planTavilyQueries(planned, { location, instructions });
   if (!plan.queries.length) return emptyOutcome;
-  const settled = await Promise.all(plan.queries.map((q) => fetchTavilyQuery(q)));
+  const llmOn = llmEnv() !== null;
+
+  // 1) Domanda/descrizione → il modello la riscrive in 2-4 ricerche lato-domanda
+  //    (chi cerca/consiglia), che sostituiscono la domanda letterale.
+  const questionKeywords = planned.filter((k) => isQuestionQuery(k));
+  const rewritten = new Map<string, TavilyQueryPlanItem[]>();
+  if (llmOn && questionKeywords.length) {
+    const results = await Promise.all(
+      questionKeywords.map((k) => rewriteDemandQueries(k, { location, instructions })),
+    );
+    questionKeywords.forEach((k, i) => {
+      const qs = results[i];
+      if (!qs) return;
+      rewritten.set(
+        k,
+        qs.slice(0, TAVILY_MAX_QUERIES_PER_KEYWORD).map((q) => ({
+          keyword: k,
+          query: q,
+          kind: "question" as const,
+          includeAnswer: false,
+          depth: "basic" as const,
+        })),
+      );
+    });
+  }
+  const queries: TavilyQueryPlanItem[] = [];
+  let rewrittenQueries = 0;
+  const replaced = new Set<string>();
+  for (const item of plan.queries) {
+    if (item.kind === "question" && !replaced.has(item.keyword)) {
+      const rep = rewritten.get(item.keyword);
+      if (rep) {
+        replaced.add(item.keyword);
+        for (const r of rep) {
+          if (queries.length >= TAVILY_MAX_QUERIES) break;
+          queries.push(r);
+          rewrittenQueries += 1;
+        }
+        continue;
+      }
+    }
+    if (queries.length >= TAVILY_MAX_QUERIES) continue;
+    queries.push(item);
+  }
+  if (!queries.length) return emptyOutcome;
+
+  const settled = await Promise.all(queries.map((q) => fetchTavilyQuery(q)));
   const seen = new Set<string>();
   const leads: DiscoveredLead[] = [];
   const perKeyword: TavilyKeywordOutcome[] = [];
-  const answers: TavilyAnswer[] = [];
+  const tavilyAnswers: TavilyAnswer[] = [];
   const dropReasons: Record<string, number> = {};
   let droppedByInstructions = 0;
   let fetched = 0;
   let used = false;
   let firstError: string | undefined;
 
-  plan.queries.forEach((item, i) => {
+  // Risultati web superstiti delle euristiche, in attesa del filtro del modello.
+  const pending: { item: TavilyQueryPlanItem; res: RawTavilyResult; outcome: TavilyKeywordOutcome }[] = [];
+  const resultsByKeyword = new Map<string, number>();
+
+  queries.forEach((item, i) => {
     const r = settled[i];
     const outcome: TavilyKeywordOutcome = {
       keyword: item.keyword,
@@ -1247,7 +1506,8 @@ export async function searchTavilyLeads(
     } else {
       used = true;
     }
-    if (r.answer) answers.push({ keyword: item.keyword, query: item.query, answer: r.answer });
+    if (r.answer) tavilyAnswers.push({ keyword: item.keyword, query: item.query, answer: r.answer });
+    resultsByKeyword.set(item.keyword, (resultsByKeyword.get(item.keyword) ?? 0) + r.results.length);
     for (const item2 of r.results) {
       fetched += 1;
       if (seen.has(item2.url)) continue;
@@ -1266,20 +1526,80 @@ export async function searchTavilyLeads(
         continue;
       }
       seen.add(item2.url);
-      leads.push({
-        source: "tavily",
-        source_url: item2.url,
-        title: item2.title,
-        description: item2.content,
-        // Tavily non restituisce la località: è quella usata nella query.
-        location,
-        price: null,
-        matched_keyword: item.keyword,
-      });
-      outcome.kept += 1;
+      pending.push({ item, res: item2, outcome });
     }
     perKeyword.push(outcome);
   });
+
+  // 2) Classificazione buyer/seller con il modello su TUTTI i risultati web
+  //    superstiti (quando la chiave c'è). Se fallisce valgono le euristiche.
+  let llmUsed = false;
+  let llmDropped = 0;
+  let survivors = pending;
+  if (llmOn && pending.length) {
+    const verdicts = await classifyWebResultsWithLlm(
+      pending.map((p) => ({ title: p.res.title, url: p.res.url, content: p.res.content })),
+      instructions,
+    );
+    if (verdicts) {
+      llmUsed = true;
+      survivors = pending.filter((_, i) => verdicts[i] === true);
+      llmDropped = pending.length - survivors.length;
+      if (process.env.STUDIO_LEADS_DEBUG === "1" && llmDropped) {
+        for (let i = 0; i < pending.length; i++) {
+          if (verdicts[i] === true) continue;
+          console.log("lead llm drop (web):", pending[i].res.url, "|", pending[i].res.title.slice(0, 60));
+        }
+      }
+    }
+  }
+  for (const p of survivors) {
+    leads.push({
+      source: "tavily",
+      source_url: p.res.url,
+      title: p.res.title,
+      description: p.res.content,
+      // Tavily non restituisce la località: è quella usata nella query.
+      location,
+      price: null,
+      matched_keyword: p.item.keyword,
+    });
+    p.outcome.kept += 1;
+  }
+
+  // 3) Risposta in italiano, costruita dal modello sui soli risultati TENUTI.
+  //    Nessuna richiesta rimasta → lo si dice, invece di mostrare le scuole.
+  const answers: TavilyAnswer[] = [];
+  for (const kw of questionKeywords) {
+    const keptForKw = leads.filter((l) => l.matched_keyword === kw);
+    if (llmOn) {
+      if (keptForKw.length) {
+        const built = await buildWebAnswer(
+          kw,
+          keptForKw.map((l) => ({ title: l.title, url: l.source_url, content: l.description })),
+          instructions,
+        );
+        answers.push({
+          keyword: kw,
+          query: kw,
+          answer:
+            built ??
+            `Trovate ${keptForKw.length} richieste pertinenti: ${keptForKw
+              .slice(0, 3)
+              .map((l) => l.title)
+              .join("; ")}.`,
+        });
+      } else if ((resultsByKeyword.get(kw) ?? 0) > 0) {
+        answers.push({ keyword: kw, query: kw, answer: NO_DEMAND_ANSWER });
+      } else {
+        const t = tavilyAnswers.find((a) => a.keyword === kw);
+        if (t) answers.push(t);
+      }
+    } else {
+      const t = tavilyAnswers.find((a) => a.keyword === kw);
+      if (t) answers.push(t);
+    }
+  }
 
   return {
     used,
@@ -1290,9 +1610,12 @@ export async function searchTavilyLeads(
     instructionsDropReasons: dropReasons,
     leads,
     perKeyword,
-    queriesRun: plan.queries.length,
+    queriesRun: queries.length,
     queriesCapped: plan.capped,
     answers,
+    rewrittenQueries,
+    llmUsed,
+    llmDropped,
     ...(used ? {} : { error: firstError }),
   };
 }
@@ -1358,6 +1681,12 @@ export interface SearchOutcome {
   webQueriesCapped: boolean;
   /** Risposte dirette della ricerca web (domande/descrizioni). */
   webAnswers: string[];
+  /** Query lato-domanda del modello (domanda riformulata) — 0 se letterale. */
+  webRewrittenQueries: number;
+  /** true se il modello ha filtrato i risultati web (buyer/seller). */
+  webLlmUsed: boolean;
+  /** Risultati web scartati dal modello perché vendono corsi. */
+  webLlmDropped: number;
 }
 
 const BLOCK_MARKERS = ["access denied", "captcha", "are you a robot", "cf-challenge"];
@@ -1582,5 +1911,8 @@ export async function searchSubitoLeads(
     webQueries: web.queriesRun,
     webQueriesCapped: web.queriesCapped,
     webAnswers: web.answers.map((a) => a.answer),
+    webRewrittenQueries: web.rewrittenQueries,
+    webLlmUsed: web.llmUsed,
+    webLlmDropped: web.llmDropped,
   };
 }
