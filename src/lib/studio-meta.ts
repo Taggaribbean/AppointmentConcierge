@@ -14,11 +14,15 @@ import { randomBytes } from "node:crypto";
 import { sql } from "~/db";
 
 export const META_GRAPH = "https://graph.facebook.com/v21.0";
+// Scopi validi per Facebook Login. "instagram_manage_messages" NON è
+// richiedibile finché l'app non ha il prodotto Instagram con la funzionalità
+// di messaggistica approvata: Meta risponde "Invalid Scopes" e blocca il
+// dialog. Va aggiunto qui quando la revisione Meta lo abilita.
 export const META_SCOPES = [
   "pages_show_list",
   "pages_manage_metadata",
+  "pages_read_engagement",
   "instagram_basic",
-  "instagram_manage_messages",
   "business_management",
 ];
 
