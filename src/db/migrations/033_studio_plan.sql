@@ -1,0 +1,14 @@
+-- 033: Studio — piano per-account (monetizzazione versione gratuita).
+-- REVOCATA: la prima versione di questa migration droppava la PRIMARY KEY
+-- (key) di studio_settings per crearne una composta (key, studio_account_id),
+-- ma le righe storiche hanno studio_account_id NULL -> errore 23502 e tabella
+-- rimasta SENZA primary key. Il vincolo originale e' stato ripristinato
+-- manualmente sul DB live (ALTER TABLE ... ADD CONSTRAINT studio_settings_pkey
+-- PRIMARY KEY (key)).
+--
+-- Disegno finale (NESSUN cambio schema): il piano vive in studio_settings con
+-- chiave namespaced `plan:<account_id>` (value JSON "free" | "no_ads"), con
+-- fallback alla chiave globale storica `plan`. Vedi planKeyFor /
+-- planForAccount in src/lib/studio-accounts.ts e POST /api/studio/upgrade.
+-- Questo file resta come documentazione: NON applicare alcuna istruzione.
+SELECT 1;

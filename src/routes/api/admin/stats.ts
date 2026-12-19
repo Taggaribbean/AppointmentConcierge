@@ -1,0 +1,3 @@
+import { createFileRoute } from "@tanstack/react-router";
+import { sql } from "~/db";
+export const Route=createFileRoute("/api/admin/stats")({server:{handlers:{GET:async({request})=>{if(request.headers.get("x-api-key")!=="elevate-admin-2026")return Response.json({error:"Unauthorized"},{status:401});try{const r=await sql`SELECT (SELECT count(*) FROM jobs WHERE is_active=true) jobs,(SELECT count(*) FROM courses WHERE is_active=true) courses,(SELECT count(*) FROM contact_messages) messages,(SELECT count(*) FROM job_applications) applications`;return Response.json(r[0])}catch{return Response.json({error:"Unable to load stats"},{status:500})}}}}});

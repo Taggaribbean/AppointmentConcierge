@@ -1,0 +1,10 @@
+import { sql } from "~/db";
+const msgs = await sql`SELECT id, direction, text FROM studio_messages WHERE conversation_id = '96b95c2f-a0a0-4631-9337-7f6d4ad55882' ORDER BY created_at`;
+console.log("MESSAGES:", JSON.stringify(msgs, null, 1));
+const convs = await sql`SELECT id, client_id, status FROM studio_conversations WHERE id = '96b95c2f-a0a0-4631-9337-7f6d4ad55882'`;
+console.log("CONV:", JSON.stringify(convs));
+const clis = await sql`SELECT id, name, phone, source FROM studio_clients ORDER BY created_at DESC LIMIT 3`;
+console.log("CLIENTS(last3):", JSON.stringify(clis, null, 1));
+const aps = await sql`SELECT count(*) FROM studio_approvals`;
+console.log("APPROVALS:", JSON.stringify(aps));
+process.exit(0);
