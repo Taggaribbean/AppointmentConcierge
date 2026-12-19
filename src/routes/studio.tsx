@@ -48,6 +48,11 @@ export const Route = createFileRoute("/studio")({
     // directly instead of 307-redirecting to /studio?tab=services.
     const out: Record<string, unknown> = {};
     if (isValidTab(search.tab)) out.tab = search.tab;
+    // Esito del ritorno da "Connetti con Meta" (callback OAuth): portati dietro
+    // nel search della route così la tab Connessioni li legge al mount.
+    if (typeof search.meta === "string") out.meta = search.meta;
+    if (typeof search.reason === "string") out.reason = search.reason;
+    if (typeof search.page === "string") out.page = search.page;
     return out;
   },
   component: StudioPage,
