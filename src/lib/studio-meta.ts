@@ -183,13 +183,76 @@ export function pickPage(pages: MetaPage[]): MetaPage | null {
   return withIg ?? pages[0];
 }
 
+export interface MetaWhatsAppInfo {
+  wabaId: string;
+  phoneNumberId: string;
+  displayPhoneNumber: string;
+  verifiedName: string;
+}
+
+/**
+ * Nome della Pagina Facebook (best effort). Di norma arriva già da
+ * me/accounts; questo è il fallback con il page token.
+ */
+export async function fetchPageName(pageId: string, pageToken: string): Promise<string> {
+  if (!pageId || !pageToken) return "";
+  try {
+    const data = await graphJson(
+      `${META_GRAPH}/${pageId}?${new URLSearchParams({ fields: "id,name", access_token: pageToken }).toString()}`,
+    );
+    return typeof data.name === "string" ? data.name : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Account WhatsApp Business collegato alla Pagina + primo numero (best effort).
+ * Con gli scope attuali (pages_show_list, business_management, instagram_basic,
+ * pages_read_engagement, pages_manage_metadata) Meta NEGA l'accesso al WABA
+ * (#100 nonexisting field / #200 permission): in quel caso ritorna null senza
+ * errori, così il collegamento Meta resta valido e i campi restano manuali.
+ * Diventerà popolato quando l'app avrà whatsapp_business_management approvato.
+ */
+export async function fetchWhatsAppInfo(
+  pageId: string,
+  pageToken: string,
+): Promise<MetaWhatsAppInfo | null> {
+  if (!pageId || !pageToken) return null;
+  try {
+    const fields =
+      "whatsapp_business_account{id,name,phone_numbers{id,display_phone_number,verified_name}}";
+    const data = await graphJson(
+      `${META_GRAPH}/${pageId}?${new URLSearchParams({ fields, access_token: pageToken }).toString()}`,
+    );
+    const waba = (data.whatsapp_business_account ?? null) as {
+      id?: string;
+      name?: string;
+      phone_numbers?: { data?: { id?: string; display_phone_number?: string; verified_name?: string }[] };
+    } | null;
+    if (!waba || !waba.id) return null;
+    const phone = waba.phone_numbers?.data?.[0];
+    return {
+      wabaId: String(waba.id),
+      phoneNumberId: phone?.id ? String(phone.id) : "",
+      displayPhoneNumber: phone?.display_phone_number ? String(phone.display_phone_number) : "",
+      verifiedName: phone?.verified_name ? String(phone.verified_name) : String(waba.name ?? ""),
+    };
+  } catch {
+    // WhatsApp non concesso (o nessun WABA collegato): si degrada senza errori.
+    return null;
+  }
+}
+
 export interface MetaConnectionInput {
   pageId: string;
+  pageName: string;
   igId: string;
   igUsername: string;
   pageAccessToken: string;
   appId: string;
   appSecret: string;
+  whatsapp?: MetaWhatsAppInfo | null;
 }
 
 /**
@@ -220,15 +283,23 @@ export async function saveMetaConnection(
   }
   const wa = (base.whatsapp ?? {}) as Record<string, unknown>;
   const ig = (base.instagram ?? {}) as Record<string, unknown>;
+  const metaWa = input.whatsapp ?? null;
+  const prevStr = (o: Record<string, unknown>, k: string) =>
+    typeof o[k] === "string" ? (o[k] as string) : "";
 
   const value = {
     whatsapp: {
-      waba_id: typeof wa.waba_id === "string" ? wa.waba_id : "",
-      phone_number_id: typeof wa.phone_number_id === "string" ? wa.phone_number_id : "",
+      // Campi WhatsApp: usa ciò che Meta concede, altrimenti conserva i valori
+      // già presenti (manuali o da un collegamento precedente).
+      waba_id: metaWa?.wabaId || prevStr(wa, "waba_id"),
+      phone_number_id: metaWa?.phoneNumberId || prevStr(wa, "phone_number_id"),
+      display_phone_number: metaWa?.displayPhoneNumber || prevStr(wa, "display_phone_number"),
+      verified_name: metaWa?.verifiedName || prevStr(wa, "verified_name"),
       access_token: input.pageAccessToken,
       app_id: input.appId,
       app_secret: input.appSecret,
       page_id: input.pageId,
+      page_name: input.pageName || prevStr(wa, "page_name"),
       source: "meta_oauth",
     },
     instagram: {
@@ -239,6 +310,7 @@ export async function saveMetaConnection(
       app_id: input.appId,
       app_secret: input.appSecret,
       page_id: input.pageId,
+      page_name: input.pageName || prevStr(ig, "page_name"),
       source: "meta_oauth",
     },
   };
