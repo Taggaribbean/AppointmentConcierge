@@ -271,6 +271,38 @@ async function findFreeSlots(service: StudioService, hours: Record<string, { ope
   return slots;
 }
 
+/**
+ * Primi orari liberi per l'assistente vocale (stessa logica del cervello chat:
+ * :00/:30, un solo orario per giorno, 30 min di preavviso). Ritorna etichetta
+ * già in italiano ("domani alle 10:00") per il prompt vocale.
+ */
+export async function freeSlotsForVoice(
+  studioAccountId: string,
+  durationMinutes: number | null,
+  hours: Record<string, { open?: string; close?: string; open_day?: boolean }>,
+): Promise<{ startsAt: string; label: string }[]> {
+  const h: Record<string, { open: string; close: string; open_day: boolean }> = {};
+  for (const day of Object.keys(DEFAULT_HOURS)) {
+    const v = hours?.[day];
+    h[day] = {
+      open: String(v?.open ?? DEFAULT_HOURS[day].open),
+      close: String(v?.close ?? DEFAULT_HOURS[day].close),
+      open_day: v?.open_day !== undefined ? Boolean(v.open_day) : DEFAULT_HOURS[day].open_day,
+    };
+  }
+  const svc: StudioService = {
+    id: "voice",
+    name: "voice",
+    description: null,
+    duration_minutes: durationMinutes,
+    price_cents: null,
+    category: null,
+    payment_link: null,
+  };
+  const slots = await findFreeSlots(svc, h, studioAccountId);
+  return slots.map((d) => ({ startsAt: d.toISOString(), label: fmtSlot(d) }));
+}
+
 // ---------------------------------------------------------------------------
 // Date/time intent from free text ("domani alle 15", "oggi", "giovedi 10:30")
 // ---------------------------------------------------------------------------

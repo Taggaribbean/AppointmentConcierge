@@ -13,12 +13,13 @@ interface LeadCall {
   duration_seconds: number | null;
   summary: string | null;
   ended_reason: string | null;
+  direction?: string | null;
   created_at: string;
 }
 
 interface StudioLead {
   id: string;
-  source: "subito" | "tavily" | "facebook" | "manual";
+  source: "subito" | "tavily" | "facebook" | "manual" | "call";
   source_url: string | null;
   title: string;
   description: string | null;
@@ -130,6 +131,7 @@ const SOURCE_LABELS: Record<StudioLead["source"], string> = {
   tavily: "Web",
   facebook: "Facebook",
   manual: "Manuale",
+  call: "Chiamata in entrata",
 };
 
 const SOURCE_CLS: Record<StudioLead["source"], string> = {
@@ -137,6 +139,7 @@ const SOURCE_CLS: Record<StudioLead["source"], string> = {
   tavily: "bg-violet-100 text-violet-700",
   facebook: "bg-indigo-100 text-indigo-700",
   manual: "bg-slate-200 text-slate-700",
+  call: "bg-emerald-100 text-emerald-700",
 };
 
 const STATUS_CLS: Record<StudioLead["status"], string> = {
@@ -827,6 +830,12 @@ export function LeadsTab() {
                       {lead.last_call && (
                         <p className="mt-1 text-sm text-slate-700">
                           <span className="font-semibold">{callStatusLabel(lead.last_call.status)}</span>
+                          {lead.last_call.direction && (
+                            <>
+                              {" · "}
+                              {lead.last_call.direction === "inbound" ? "In entrata" : "In uscita"}
+                            </>
+                          )}
                           {" · "}durata {formatCallDuration(lead.last_call.duration_seconds)}
                           {" · "}
                           {formatDate(lead.last_call.created_at)}

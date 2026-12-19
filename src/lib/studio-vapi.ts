@@ -1,12 +1,16 @@
-// Studio — chiamate con assistente vocale (Vapi) — prima versione.
+// Studio — chiamate con assistente vocale (Vapi).
 //
-// Ogni studio ha il proprio assistente vocale, creato via API (italiano, si
-// dichiara AI). Le chiamate in uscita partono da POST /api/studio/vapi/call e
-// l'esito arriva dal webhook pubblico POST /api/vapi/webhook (end-of-call-report).
+// Ogni studio ha UN assistente vocale, creato via API (italiano, si dichiara AI):
+// risponde alle chiamate in entrata del numero dello studio (comportamento base:
+// prima frase di saluto in entrata) e fa le chiamate in uscita con
+// assistantOverrides (primo messaggio + nome/motivo). Le chiamate in uscita
+// partono da POST /api/studio/vapi/call e l'esito arriva dal webhook pubblico
+// POST /api/vapi/webhook (end-of-call-report, tool-calls).
 //
 // Vincoli: nessuna dipendenza nuova (fetch diretto a https://api.vapi.ai), e
 // nessuna chiamata parte senza un numero collegato in Vapi (VAPI_PHONE_NUMBER_ID).
 import { sql } from "~/db";
+import { freeSlotsForVoice } from "~/lib/studio-brain";
 
 export const VAPI_API_BASE = "https://api.vapi.ai";
 /** URL pubblico del webhook registrato sugli assistenti (end-of-call-report). */
@@ -165,7 +169,7 @@ export function buildVoiceSystemPrompt(ctx: StudioVoiceContext): string {
     ? ctx.services.map(priceLine).join("\n")
     : "- nessun servizio inserito: dì che lo studio ti dirà quali servizi offre";
   return [
-    `Sei l'assistente vocale AI dello studio "${ctx.studioName}". Stai telefonando a una persona che ha lasciato il proprio numero su un annuncio o una richiesta di informazioni.`,
+    `Sei l'assistente vocale AI dello studio "${ctx.studioName}". Lo stesso assistente risponde alle chiamate in entrata dello studio e fa le chiamate in uscita.`,
     "Dichiari sempre, se serve, di essere un assistente vocale AI dello studio: non devi mai far credere di essere una persona.",
     "",
     "SERVIZI DELLO STUDIO (nome, durata, prezzo):",
@@ -174,13 +178,16 @@ export function buildVoiceSystemPrompt(ctx: StudioVoiceContext): string {
     `ORARI DI LAVORO: ${hoursLine(ctx.hours)}`,
     ctx.aiInstructions ? `ISTRUZIONI DEL TITOLARE: ${ctx.aiInstructions}` : "",
     "",
+    "TIPO DI CHIAMATA:",
+    "- Se il nome e il motivo qui sotto sono vuoti o contengono ancora i segnaposto {{nome}} / {{motivo}}, la chiamata è IN ENTRATA: una persona telefona allo studio per informazioni. Presentati come assistente vocale AI dello studio, chiedi come puoi aiutarla e rispondi su servizi, prezzi, durata e orari usando solo i dati qui sopra.",
+    "- Se nome e motivo sono compilati, la chiamata è IN USCITA: stai chiamando tu quella persona per la sua richiesta.",
     "CONTESTO DELLA CHIAMATA (fornito dal sistema): nome della persona: {{nome}}; motivo della chiamata: {{motivo}}.",
     "",
     "REGOLE:",
     "- Parla SEMPRE in italiano, tono cordiale e professionale, frasi brevi e naturali per il telefono.",
     "- Fai una domanda alla volta e ascolta la risposta.",
-    "- Non inventare prezzi, durate, disponibilità o orari: usa solo i dati qui sopra. Se non sai qualcosa, dì che lo chiederai al titolare dello studio e che la ricontatterà.",
-    "- Non promettere appuntamenti a un orario preciso: raccogli l'interesse e dì che lo studio la ricontatterà per confermare.",
+    "- Non inventare prezzi, durate, disponibilità o orari: usa solo i dati qui sopra. Se non sai qualcosa, dì \"lo chiedo allo studio\" e prendi nota di nome, numero di telefono e richiesta.",
+    "- Se la persona vuole un appuntamento, usa lo strumento verifica_disponibilita per vedere i primi orari liberi e proponile quelli. Se è d'accordo, prendi nota di nome, numero, servizio e orario preferito e dì che lo studio la ricontatterà per la conferma.",
     "- Se ti chiedono se sei un'AI o una persona, rispondi con sincerità che sei un assistente vocale AI dello studio.",
     "- Se la persona dice di non volere essere chiamata o non è interessata, scusati e chiudi la chiamata con cortesia; non insistere.",
     "- Se non è un buon momento, offri di richiamare più tardi e chiudi con cortesia.",
@@ -190,9 +197,12 @@ export function buildVoiceSystemPrompt(ctx: StudioVoiceContext): string {
     .join("\n");
 }
 
-/** Primo messaggio dell'assistente: dichiara di essere un'AI e chiede se è un buon momento. */
+/**
+ * Primo messaggio BASE dell'assistente = saluto per le chiamate in ENTRATA.
+ * Le chiamate in uscita usano l'override (buildCallFirstMessage).
+ */
 export function buildFirstMessage(studioName: string): string {
-  return `Ciao, sono l'assistente vocale AI di ${studioName}. La chiamo per una sua richiesta: è un buon momento per parlare un minuto?`;
+  return `Buongiorno, ha chiamato ${studioName}, sono l'assistente vocale AI dello studio. Come posso aiutarla?`;
 }
 
 /** Primo messaggio della singola chiamata (override per il lead/cliente chiamato). */
@@ -207,6 +217,49 @@ export function buildCallFirstMessage(
   return `Ciao${name}, sono l'assistente vocale AI di ${studioName}. La chiamo${reason}. È un buon momento per parlare un minuto?`;
 }
 
+/** Strumento che l'assistente può chiamare durante la conversazione (tool-calls). */
+export interface VapiToolDef {
+  type: "function";
+  async: boolean;
+  function: {
+    name: string;
+    description: string;
+    parameters: { type: "object"; properties: Record<string, unknown>; required?: string[] };
+  };
+}
+
+/** Nome dello strumento per la disponibilità orari (gestito dal webhook). */
+export const VAPI_TOOL_AVAILABILITY = "verifica_disponibilita";
+
+/**
+ * Strumento "verifica_disponibilita": legge il calendario dello studio (stessi
+ * orari liberi del cervello chat) così l'assistente può proporre un appuntamento
+ * in entrata quando c'è uno slot libero. La chiamata arriva al webhook come
+ * evento `tool-calls` e la risposta viene restituita in `results`.
+ */
+export function buildVoiceTools(): VapiToolDef[] {
+  return [
+    {
+      type: "function",
+      async: false,
+      function: {
+        name: VAPI_TOOL_AVAILABILITY,
+        description:
+          "Controlla il calendario dello studio e restituisce i primi due orari liberi (in giorni diversi) per un appuntamento. Usalo quando la persona chiede un appuntamento o chiede quando c'è posto.",
+        parameters: {
+          type: "object",
+          properties: {
+            servizio: {
+              type: "string",
+              description: "Nome del servizio richiesto dalla persona, se lo ha detto.",
+            },
+          },
+        },
+      },
+    },
+  ];
+}
+
 export interface VapiAssistantConfig {
   name: string;
   firstMessage: string;
@@ -217,11 +270,25 @@ export interface VapiAssistantConfig {
     languages: string[];
     fallbackPlan: { autoFallback: { enabled: boolean } };
   };
-  model: { provider: string; model: string; messages: { role: "system"; content: string }[] };
+  model: {
+    provider: string;
+    model: string;
+    messages: { role: "system"; content: string }[];
+    tools: VapiToolDef[];
+  };
   firstMessageMode: "assistant-speaks-first";
   endCallFunctionEnabled: boolean;
   serverUrl: string;
-  analysisPlan: { summaryPlan: { enabled: boolean } };
+  analysisPlan: {
+    summaryPlan: { enabled: boolean };
+    structuredDataPlan: {
+      enabled: boolean;
+      schema: {
+        type: "object";
+        properties: Record<string, unknown>;
+      };
+    };
+  };
   metadata: { studioAccountId: string };
 }
 
@@ -240,11 +307,30 @@ export function buildAssistantConfig(ctx: StudioVoiceContext): VapiAssistantConf
       provider: "vapi",
       model: VAPI_MODEL,
       messages: [{ role: "system", content: buildVoiceSystemPrompt(ctx) }],
+      tools: buildVoiceTools(),
     },
     firstMessageMode: "assistant-speaks-first",
     endCallFunctionEnabled: true,
     serverUrl: VAPI_WEBHOOK_URL,
-    analysisPlan: { summaryPlan: { enabled: true } },
+    analysisPlan: {
+      summaryPlan: { enabled: true },
+      structuredDataPlan: {
+        enabled: true,
+        schema: {
+          type: "object",
+          properties: {
+            callerName: {
+              type: "string",
+              description: "Nome della persona che ha chiamato (solo se lo dice). Vuoto se non lo dice.",
+            },
+            request: {
+              type: "string",
+              description: "Cosa chiede la persona: servizio, orario, domanda o richiesta di informazioni.",
+            },
+          },
+        },
+      },
+    },
     metadata: { studioAccountId: ctx.accountId },
   };
 }
@@ -490,12 +576,12 @@ export async function startStudioCall(
   const status = str(data?.status) ?? "queued";
   const rows = (await sql`
     INSERT INTO studio_calls
-      (studio_account_id, vapi_call_id, lead_id, client_id, phone_number, status)
+      (studio_account_id, vapi_call_id, lead_id, client_id, phone_number, status, direction)
     VALUES (
       ${accountId}, ${vapiCallId},
       ${target.kind === "lead" ? target.id : null},
       ${target.kind === "client" ? target.id : null},
-      ${target.phone}, ${status}
+      ${target.phone}, ${status}, 'outbound'
     )
     RETURNING id, vapi_call_id, status, lead_id, client_id, phone_number, created_at
   `) as unknown as StartedCall[];
@@ -503,7 +589,53 @@ export async function startStudioCall(
 }
 
 // ---------------------------------------------------------------------------
-// Webhook Vapi (end-of-call-report)
+// Disponibilità orari per l'assistente (strumento verifica_disponibilita)
+// ---------------------------------------------------------------------------
+
+function normText(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+/**
+ * Risposta allo strumento verifica_disponibilita: i primi due orari liberi
+ * dello studio (stessi orari del cervello chat) in testo per la voce.
+ * Non lancia mai: in caso di errore restituisce un'istruzione di fallback.
+ */
+export async function voiceAvailabilityReply(
+  accountId: string | null,
+  servizio: string | null,
+): Promise<string> {
+  const fallback =
+    "Non riesco a leggere il calendario: dì alla persona che lo studio la ricontatterà e prendi nota di nome, numero e richiesta.";
+  if (!accountId) return fallback;
+  try {
+    const ctx = await loadStudioVoiceContext(accountId);
+    if (!ctx) return fallback;
+    let duration: number | null = null;
+    if (servizio) {
+      const wanted = normText(servizio).trim();
+      const found = ctx.services.find((s) => {
+        const n = normText(s.name).trim();
+        return n && wanted && (n.includes(wanted) || wanted.includes(n));
+      });
+      duration = found?.duration_minutes ?? null;
+    }
+    const slots = await freeSlotsForVoice(accountId, duration, ctx.hours);
+    if (!slots.length) {
+      return "Nessun orario libero nei prossimi 14 giorni: dì alla persona che lo studio la ricontatterà per fissare l'appuntamento e prendi nota di nome, numero e richiesta.";
+    }
+    return `Primi orari liberi: ${slots.map((s) => s.label).join("; ")}. Proponili alla persona; se le vanno bene prendi nota di nome, numero e servizio e dì che lo studio confermerà l'appuntamento.`;
+  } catch (e) {
+    console.error("vapi availability error", e);
+    return fallback;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook Vapi (end-of-call-report, tool-calls)
 // ---------------------------------------------------------------------------
 
 function num(v: unknown): number | null {
@@ -511,16 +643,146 @@ function num(v: unknown): number | null {
   return Number.isFinite(n) ? Math.round(n) : null;
 }
 
+/** Studio dell'evento: da metadata, poi dall'assistente, poi dalla chiamata. */
+async function resolveEventAccountId(
+  metadata: Record<string, unknown>,
+  assistantId: string | null,
+  callId: string | null,
+): Promise<string | null> {
+  let accountId = str(metadata.accountId);
+  if (!accountId && assistantId) {
+    const rows = (await sql`
+      SELECT id FROM studio_accounts WHERE vapi_assistant_id = ${assistantId} LIMIT 1
+    `) as unknown as { id: string }[];
+    accountId = str(rows[0]?.id);
+  }
+  if (!accountId && callId) {
+    const rows = (await sql`
+      SELECT studio_account_id FROM studio_calls WHERE vapi_call_id = ${callId} LIMIT 1
+    `) as unknown as { studio_account_id: string | null }[];
+    accountId = str(rows[0]?.studio_account_id);
+  }
+  return accountId;
+}
+
+/**
+ * Chiamante in entrata → lead dello studio: se esiste già una lead con lo
+ * stesso numero si riusa e si aggiorna il riassunto; altrimenti se ne crea una
+ * nuova (source 'call') con nome (se detto), numero e richiesta.
+ */
+async function ensureInboundLead(
+  accountId: string,
+  callerNumber: string | null,
+  callerName: string | null,
+  request: string | null,
+  summary: string | null,
+): Promise<string | null> {
+  const summaryText = (summary ?? request ?? "").trim().slice(0, 1000) || null;
+  const digits = callerNumber ? callerNumber.replace(/\D/g, "").slice(-9) : "";
+  if (digits.length >= 6) {
+    const rows = (await sql`
+      SELECT id FROM studio_leads
+      WHERE studio_account_id = ${accountId}
+        AND contact_info IS NOT NULL
+        AND regexp_replace(contact_info, '[^0-9]', '', 'g') LIKE ${"%" + digits}
+      ORDER BY created_at DESC
+      LIMIT 1
+    `) as unknown as { id: string }[];
+    if (rows[0]) {
+      if (summaryText) {
+        await sql`
+          UPDATE studio_leads
+          SET last_call_summary = ${summaryText}, updated_at = now()
+          WHERE id = ${rows[0].id}
+        `;
+      }
+      return rows[0].id;
+    }
+  }
+  const title = callerName
+    ? `Chiamata in entrata — ${callerName}`
+    : callerNumber
+      ? `Chiamata in entrata da ${callerNumber}`
+      : "Chiamata in entrata";
+  const description = (request ?? summary ?? "").trim().slice(0, 2000) || null;
+  const inserted = (await sql`
+    INSERT INTO studio_leads
+      (studio_account_id, source, title, description, contact_info, last_call_summary)
+    VALUES (
+      ${accountId}, 'call', ${title.slice(0, 200)}, ${description},
+      ${callerNumber}, ${summaryText}
+    )
+    RETURNING id
+  `) as unknown as { id: string }[];
+  return str(inserted[0]?.id);
+}
+
+interface VapiToolCallItem {
+  id?: string;
+  toolCallId?: string;
+  name?: string;
+  arguments?: unknown;
+  function?: { name?: string; arguments?: unknown };
+}
+
+/** Evento `tool-calls`: esegue gli strumenti e restituisce i risultati a Vapi. */
+async function handleToolCalls(
+  message: Record<string, unknown>,
+  metadata: Record<string, unknown>,
+  callId: string | null,
+): Promise<{ results: { toolCallId: string; result: string }[] }> {
+  const listRaw = message.toolCallList ?? message.toolCalls;
+  const list = Array.isArray(listRaw) ? (listRaw as VapiToolCallItem[]) : [];
+  const call = (message.call && typeof message.call === "object"
+    ? message.call
+    : {}) as Record<string, unknown>;
+  const assistantId = str(call.assistantId) ?? str(message.assistantId);
+  const accountId = await resolveEventAccountId(metadata, assistantId, callId);
+  const results: { toolCallId: string; result: string }[] = [];
+  for (const tc of list) {
+    const toolCallId = str(tc.toolCallId) ?? str(tc.id) ?? "";
+    const name = str(tc.function?.name) ?? str(tc.name) ?? "";
+    const rawArgs = tc.function?.arguments ?? tc.arguments;
+    let args: Record<string, unknown> = {};
+    if (typeof rawArgs === "string") {
+      try {
+        const parsed = JSON.parse(rawArgs) as unknown;
+        if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
+      } catch {
+        args = {};
+      }
+    } else if (rawArgs && typeof rawArgs === "object") {
+      args = rawArgs as Record<string, unknown>;
+    }
+    let result: string;
+    if (name === VAPI_TOOL_AVAILABILITY) {
+      result = await voiceAvailabilityReply(accountId, str(args.servizio));
+    } else {
+      result = "Strumento non disponibile.";
+    }
+    results.push({ toolCallId, result });
+  }
+  return { results };
+}
+
+export interface VapiWebhookReply {
+  /** Presente solo per l'evento `tool-calls` (risposta sincrona a Vapi). */
+  results?: { toolCallId: string; result: string }[];
+}
+
 /**
  * Gestisce un evento del webhook Vapi. Non lancia mai: gli errori vengono
  * loggati (il webhook risponde sempre 200).
  *
- * end-of-call-report: aggiorna la chiamata in studio_calls (stato, durata,
- * transcript, summary, recordingUrl, endedReason) trovando studio e lead da
- * metadata (o dall'assistente / dall'id chiamata), e salva il riassunto breve
- * sul lead (studio_leads.last_call_summary).
+ * - tool-calls: esegue verifica_disponibilita e restituisce i risultati.
+ * - end-of-call-report: aggiorna la chiamata in studio_calls (stato, durata,
+ *   transcript, summary, recordingUrl, endedReason, direzione, numero
+ *   chiamante) trovando studio e lead da metadata (o dall'assistente /
+ *   dall'id chiamata), e salva il riassunto breve sul lead
+ *   (studio_leads.last_call_summary). Per una chiamata IN ENTRATA senza lead
+ *   salva il chiamante come nuova lead (source 'call').
  */
-export async function handleVapiWebhook(payload: unknown): Promise<void> {
+export async function handleVapiWebhook(payload: unknown): Promise<VapiWebhookReply | undefined> {
   try {
     const root = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
     if (!root) return;
@@ -540,9 +802,12 @@ export async function handleVapiWebhook(payload: unknown): Promise<void> {
           : {};
     const metadata = metaRaw as Record<string, unknown>;
     const assistantId = str(call.assistantId) ?? str(message.assistantId);
-    let accountId = str(metadata.accountId);
     const metaLeadId = str(metadata.leadId);
     const metaClientId = str(metadata.clientId);
+
+    if (type === "tool-calls") {
+      return await handleToolCalls(message, metadata, callId);
+    }
 
     if (type === "status-update") {
       const status = str(message.status);
@@ -557,18 +822,7 @@ export async function handleVapiWebhook(payload: unknown): Promise<void> {
 
     if (type !== "end-of-call-report") return;
 
-    if (!accountId && assistantId) {
-      const rows = (await sql`
-        SELECT id FROM studio_accounts WHERE vapi_assistant_id = ${assistantId} LIMIT 1
-      `) as unknown as { id: string }[];
-      accountId = str(rows[0]?.id);
-    }
-    if (!accountId && callId) {
-      const rows = (await sql`
-        SELECT studio_account_id FROM studio_calls WHERE vapi_call_id = ${callId} LIMIT 1
-      `) as unknown as { studio_account_id: string | null }[];
-      accountId = str(rows[0]?.studio_account_id);
-    }
+    let accountId = await resolveEventAccountId(metadata, assistantId, callId);
 
     const artifact = (message.artifact && typeof message.artifact === "object"
       ? message.artifact
@@ -584,7 +838,29 @@ export async function handleVapiWebhook(payload: unknown): Promise<void> {
     const recordingUrl = str(artifact.recordingUrl) ?? str(message.recordingUrl);
     const endedReason = str(message.endedReason) ?? str(call.endedReason);
 
+    // Direzione: Vapi mette call.type = inboundPhoneCall / outboundPhoneCall.
+    // Senza tipo, una chiamata con lead/cliente in metadata è in uscita.
+    const callType = str(call.type);
+    const callDir = str(call.direction);
+    let direction: "inbound" | "outbound" | null =
+      callType === "inboundPhoneCall"
+        ? "inbound"
+        : callType === "outboundPhoneCall"
+          ? "outbound"
+          : callDir === "inbound" || callDir === "outbound"
+            ? callDir
+            : null;
+    if (!direction && (metaLeadId || metaClientId)) direction = "outbound";
+
+    const customer = (call.customer && typeof call.customer === "object"
+      ? call.customer
+      : message.customer && typeof message.customer === "object"
+        ? message.customer
+        : {}) as Record<string, unknown>;
+    const callerNumber = str(customer.number);
+
     let leadId = metaLeadId;
+    let callRowId: string | null = null;
     if (callId) {
       const updated = (await sql`
         UPDATE studio_calls
@@ -594,26 +870,68 @@ export async function handleVapiWebhook(payload: unknown): Promise<void> {
             summary = ${summary},
             recording_url = ${recordingUrl},
             ended_reason = ${endedReason},
+            direction = COALESCE(${direction}::text, direction),
+            phone_number = COALESCE(phone_number, ${callerNumber}::text),
             updated_at = now()
         WHERE vapi_call_id = ${callId}
-        RETURNING id, studio_account_id, lead_id
-      `) as unknown as { id: string; studio_account_id: string | null; lead_id: string | null }[];
+        RETURNING id, studio_account_id, lead_id, direction
+      `) as unknown as {
+        id: string;
+        studio_account_id: string | null;
+        lead_id: string | null;
+        direction: string | null;
+      }[];
       if (updated[0]) {
+        callRowId = updated[0].id;
         leadId = leadId ?? updated[0].lead_id;
         accountId = accountId ?? str(updated[0].studio_account_id);
+        direction = direction ?? (updated[0].direction === "inbound" ? "inbound" : null);
       } else if (accountId) {
-        // Chiamata non registrata da noi (es. avviata dalla dashboard Vapi):
-        // si salva comunque l'esito.
-        await sql`
+        // Chiamata non registrata da noi (es. chiamata in entrata o avviata
+        // dalla dashboard Vapi): si salva comunque l'esito.
+        const inserted = (await sql`
           INSERT INTO studio_calls
             (studio_account_id, vapi_call_id, lead_id, client_id, phone_number, status,
-             duration_seconds, transcript, summary, recording_url, ended_reason)
+             duration_seconds, transcript, summary, recording_url, ended_reason, direction)
           VALUES (
             ${accountId}, ${callId}, ${leadId}, ${metaClientId},
-            ${str((call.customer as Record<string, unknown> | undefined)?.number)}, ${status},
-            ${durationSeconds}, ${transcript}, ${summary}, ${recordingUrl}, ${endedReason}
+            ${callerNumber}, ${status},
+            ${durationSeconds}, ${transcript}, ${summary}, ${recordingUrl}, ${endedReason},
+            ${direction ?? "outbound"}
           )
-        `;
+          RETURNING id
+        `) as unknown as { id: string }[];
+        callRowId = str(inserted[0]?.id);
+      }
+    }
+
+    // Chiamata in entrata senza lead: il chiamante diventa una nuova lead
+    // (nome se detto, numero, richiesta nel riassunto) visibile nel tab Lead.
+    if (accountId && direction === "inbound" && !leadId) {
+      const structuredRaw = analysis.structuredData ?? artifact.structuredData;
+      const structured = (structuredRaw && typeof structuredRaw === "object"
+        ? structuredRaw
+        : {}) as Record<string, unknown>;
+      const callerName =
+        str(structured.callerName) ?? str(structured.caller_name) ?? str(structured.nome);
+      const request =
+        str(structured.request) ?? str(structured.richiesta) ?? str(structured.reason);
+      const newLeadId = await ensureInboundLead(
+        accountId,
+        callerNumber,
+        callerName,
+        request,
+        summary,
+      );
+      if (newLeadId) {
+        leadId = newLeadId;
+        if (callRowId) {
+          await sql`
+            UPDATE studio_calls
+            SET lead_id = ${newLeadId}, updated_at = now()
+            WHERE id = ${callRowId}
+          `;
+        }
       }
     }
 
