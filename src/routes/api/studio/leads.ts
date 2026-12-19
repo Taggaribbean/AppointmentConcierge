@@ -25,7 +25,8 @@ export const Route = createFileRoute("/api/studio/leads")({
                    (SELECT json_build_object(
                       'id', c.id, 'vapi_call_id', c.vapi_call_id, 'status', c.status,
                       'duration_seconds', c.duration_seconds, 'summary', c.summary,
-                      'ended_reason', c.ended_reason, 'created_at', c.created_at)
+                      'ended_reason', c.ended_reason, 'direction', c.direction,
+                      'created_at', c.created_at)
                     FROM studio_calls c
                     WHERE c.lead_id = studio_leads.id AND c.studio_account_id = ${account.id}
                     ORDER BY c.created_at DESC LIMIT 1) AS last_call,
