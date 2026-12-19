@@ -929,14 +929,22 @@ function llmEnv(): LlmEnv | null {
   return { key, base, model };
 }
 
-/** Una chiamata chat/completions che ritorna un oggetto JSON, o null. Mai lancia. */
+/**
+ * Una chiamata chat/completions che ritorna un oggetto JSON, o null. Mai lancia.
+ * `onFail` (opzionale) riceve il motivo del fallimento, per il log del chiamante.
+ */
 async function llmJsonObject(
   system: string,
   user: string,
   timeoutMs: number,
+  onFail?: (reason: string) => void,
 ): Promise<Record<string, unknown> | null> {
+  const fail = (reason: string): null => {
+    onFail?.(reason);
+    return null;
+  };
   const cfg = llmEnv();
-  if (!cfg) return null;
+  if (!cfg) return fail("modello non configurato");
   try {
     const res = await fetch(`${cfg.base}/chat/completions`, {
       method: "POST",
@@ -952,16 +960,26 @@ async function llmJsonObject(
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return fail(`HTTP ${res.status}`);
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
     const content = data.choices?.[0]?.message?.content;
-    if (!content) return null;
-    const parsed = JSON.parse(content) as unknown;
+    if (!content) return fail("risposta vuota");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      return fail("JSON non valido");
+    }
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
+      : fail("JSON non oggetto");
+  } catch (err) {
+    const name = (err as { name?: string } | null)?.name;
+    return fail(
+      name === "TimeoutError" || name === "AbortError"
+        ? "timeout"
+        : `errore chiamata${name ? ` (${name})` : ""}`,
+    );
   }
 }
 
@@ -1038,10 +1056,39 @@ export async function classifyWebResultsWithLlm(
       url: r.url,
       testo: (r.content ?? "").slice(0, 400),
     }));
-    const parsed = await llmJsonObject(system, JSON.stringify(payload), LLM_CLASSIFY_TIMEOUT_MS);
-    if (!parsed || !Array.isArray(parsed.keep)) return null;
+    let keep: unknown[] | null = null;
+    let reason = "";
+    // Un retry singolo: al primo giro a freddo la chiamata può fallire
+    // (timeout/errore/JSON non valido) e i risultati resterebbero tutti lead.
+    for (let attempt = 1; attempt <= 2 && !keep; attempt++) {
+      let failReason = "";
+      const parsed = await llmJsonObject(
+        system,
+        JSON.stringify(payload),
+        LLM_CLASSIFY_TIMEOUT_MS,
+        (r) => {
+          failReason = r;
+        },
+      );
+      if (parsed && Array.isArray(parsed.keep)) {
+        keep = parsed.keep;
+        break;
+      }
+      reason = failReason || "JSON senza campo keep";
+      if (attempt === 1) {
+        console.warn(
+          `[studio-leads] classifyWebResultsWithLlm: tentativo 1 fallito (${reason}), riprovo una volta`,
+        );
+      }
+    }
+    if (!keep) {
+      console.warn(
+        `[studio-leads] classifyWebResultsWithLlm: fallback alle euristiche (${reason})`,
+      );
+      return null;
+    }
     const keepSet = new Set(
-      parsed.keep.filter((n): n is number => typeof n === "number" && Number.isInteger(n)),
+      keep.filter((n): n is number => typeof n === "number" && Number.isInteger(n)),
     );
     for (let i = 0; i < chunk.length; i++) out.push(keepSet.has(i));
   }
