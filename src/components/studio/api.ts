@@ -62,6 +62,18 @@ export interface StudioMember {
   created_at: string;
 }
 
+export interface StudioEmailSend {
+  id: string;
+  list_id: string | null;
+  list_name: string;
+  subject: string;
+  total_count: number;
+  sent_count: number;
+  skipped_count: number;
+  error_count: number;
+  created_at: string;
+}
+
 export interface StudioCustomField {
   id: string;
   label: string;

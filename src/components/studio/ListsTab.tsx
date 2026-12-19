@@ -1,6 +1,6 @@
 // Studio AI — tab Liste: CRUD liste, membri, import email (singola + CSV/textarea).
 import { useEffect, useState } from "react";
-import { api, type StudioList, type StudioMember } from "./api";
+import { api, type StudioEmailSend, type StudioList, type StudioMember } from "./api";
 import {
   Btn,
   ConfirmModal,
@@ -26,7 +26,15 @@ export function ListsTab() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<StudioList | null>(null);
   const [deleting, setDeleting] = useState<StudioList | null>(null);
+  const [sending, setSending] = useState<StudioList | null>(null);
+  const [sends, setSends] = useState<StudioEmailSend[]>([]);
   const [busy, setBusy] = useState(false);
+
+  const loadSends = () => {
+    api<{ sends: StudioEmailSend[] }>("/api/studio/email-sends")
+      .then((d) => setSends(d.sends))
+      .catch(() => {});
+  };
 
   const load = () => {
     setLoading(true);
@@ -36,6 +44,7 @@ export function ListsTab() {
       .finally(() => setLoading(false));
   };
   useEffect(load, []);
+  useEffect(loadSends, []);
 
   const doDelete = async () => {
     if (!deleting) return;
@@ -98,6 +107,12 @@ export function ListsTab() {
                       Apri
                     </button>
                     <button
+                      onClick={() => setSending(l)}
+                      className="mr-2 rounded-lg px-2 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-50"
+                    >
+                      Invia email
+                    </button>
+                    <button
                       onClick={() => setEditing(l)}
                       className="mr-2 rounded-lg px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-100"
                     >
@@ -115,6 +130,65 @@ export function ListsTab() {
             </tbody>
           </table>
         </div>
+      )}
+      <div className="mt-8">
+        <h3 className="text-lg font-bold text-slate-900">Invii email dalle liste</h3>
+        <p className="mb-3 mt-1 text-sm text-slate-500">
+          Storico degli invii: ogni email parte con il link di disiscrizione; gli indirizzi
+          che hanno rinunciato vengono saltati.
+        </p>
+        {sends.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-slate-300 py-6 text-center text-sm text-slate-400">
+            Nessun invio registrato.
+          </p>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
+            <table className="min-w-full divide-y divide-slate-200 text-sm">
+              <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">Data</th>
+                  <th className="px-4 py-3">Lista</th>
+                  <th className="px-4 py-3">Oggetto</th>
+                  <th className="px-4 py-3">Inviati</th>
+                  <th className="px-4 py-3">Saltati</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sends.map((s) => (
+                  <tr key={s.id}>
+                    <td className="whitespace-nowrap px-4 py-2 text-slate-500">
+                      {new Date(s.created_at).toLocaleString("it-IT", {
+                        day: "2-digit",
+                        month: "2-digit",
+                        year: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </td>
+                    <td className="px-4 py-2 font-medium text-slate-800">{s.list_name}</td>
+                    <td className="px-4 py-2 text-slate-600">{s.subject}</td>
+                    <td className="px-4 py-2 font-semibold text-green-700">{s.sent_count}</td>
+                    <td className="px-4 py-2 text-slate-500">
+                      {s.skipped_count}
+                      {s.error_count > 0 && (
+                        <span className="ml-1 text-red-600">(+{s.error_count} errori)</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      {sending && (
+        <SendEmailModal
+          list={sending}
+          onClose={() => setSending(null)}
+          onSent={() => {
+            loadSends();
+          }}
+        />
       )}
       {creating && (
         <ListModal
@@ -383,6 +457,168 @@ function ListDetail({
               </tbody>
             </table>
           </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+interface RecipientPreview {
+  list: { id: string; name: string };
+  total: number;
+  recipients: number;
+  opted_out: number;
+}
+
+interface SendResult {
+  total: number;
+  sent: number;
+  skipped: number;
+  errors: number;
+}
+
+function SendEmailModal({
+  list,
+  onClose,
+  onSent,
+}: {
+  list: StudioList;
+  onClose: () => void;
+  onSent: () => void;
+}) {
+  const [preview, setPreview] = useState<RecipientPreview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<SendResult | null>(null);
+
+  useEffect(() => {
+    setLoading(true);
+    api<RecipientPreview>(`/api/studio/lists/${list.id}/send`)
+      .then((d) => setPreview(d))
+      .catch((e) => setError((e as Error).message))
+      .finally(() => setLoading(false));
+  }, [list.id]);
+
+  const canSend = subject.trim().length > 0 && body.trim().length > 0;
+
+  const doSend = async () => {
+    setSending(true);
+    setError("");
+    try {
+      const res = await api<SendResult>(`/api/studio/lists/${list.id}/send`, {
+        method: "POST",
+        body: { subject: subject.trim(), body: body.trim() },
+      });
+      setResult(res);
+      setConfirming(false);
+      onSent();
+    } catch (e) {
+      setError((e as Error).message);
+      setConfirming(false);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <Modal title={`Invia email: ${list.name}`} onClose={onClose} wide>
+      <div className="space-y-4">
+        {loading ? (
+          <p className="text-sm text-slate-400">Calcolo destinatari…</p>
+        ) : preview ? (
+          <div className="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-600">
+            <span className="font-bold text-slate-900">
+              {preview.recipients} {preview.recipients === 1 ? "destinatario" : "destinatari"}
+            </span>{" "}
+            ({preview.total} {preview.total === 1 ? "iscritto" : "iscritti"}
+            {preview.opted_out > 0
+              ? `, ${preview.opted_out} ${preview.opted_out === 1 ? "saltato" : "saltati"} perché disiscritti`
+              : ""}
+            ).
+          </div>
+        ) : null}
+
+        {result ? (
+          <div className="space-y-3">
+            <SuccessNote
+              message={`Invio completato: ${result.sent} email inviate, ${result.skipped} saltate (disiscritti)${
+                result.errors > 0 ? `, ${result.errors} errori` : ""
+              }.`}
+            />
+            <p className="text-xs text-slate-500">
+              Le email sono in coda di invio con il link di disiscrizione.
+            </p>
+            <div className="flex justify-end">
+              <Btn kind="subtle" onClick={onClose}>
+                Chiudi
+              </Btn>
+            </div>
+          </div>
+        ) : confirming ? (
+          <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4">
+            <p className="text-sm font-semibold text-slate-800">
+              Confermi l'invio a {preview?.recipients ?? 0}{" "}
+              {(preview?.recipients ?? 0) === 1 ? "destinatario" : "destinatari"}?
+            </p>
+            <p className="text-xs text-slate-600">
+              Oggetto: {subject.trim()}
+            </p>
+            <ErrorNote message={error} />
+            <div className="flex justify-end gap-2">
+              <Btn kind="subtle" onClick={() => setConfirming(false)} disabled={sending}>
+                Annulla
+              </Btn>
+              <Btn onClick={doSend} disabled={sending}>
+                {sending ? "Invio in corso…" : "Conferma invio"}
+              </Btn>
+            </div>
+          </div>
+        ) : (
+          <>
+            <Field label="Oggetto *">
+              <input
+                className={inputCls}
+                value={subject}
+                maxLength={200}
+                onChange={(e) => setSubject(e.target.value)}
+                placeholder="Es. Novità e promozioni del mese"
+              />
+            </Field>
+            <Field label="Messaggio *">
+              <textarea
+                className={inputCls}
+                rows={8}
+                value={body}
+                maxLength={10000}
+                onChange={(e) => setBody(e.target.value)}
+                placeholder="Scrivi il testo dell'email…"
+              />
+            </Field>
+            <p className="text-xs text-slate-400">
+              Ogni email parte con il link di disiscrizione; chi ha già rinunciato viene
+              saltato automaticamente.
+            </p>
+            <ErrorNote message={error} />
+            <div className="flex justify-end gap-2">
+              <Btn kind="subtle" onClick={onClose}>
+                Annulla
+              </Btn>
+              <Btn
+                onClick={() => setConfirming(true)}
+                disabled={!canSend || !preview || preview.recipients === 0}
+              >
+                Invia
+              </Btn>
+            </div>
+            {preview && preview.recipients === 0 && (
+              <p className="text-right text-xs text-red-600">
+                Nessun destinatario disponibile in questa lista.
+              </p>
+            )}
+          </>
         )}
       </div>
     </Modal>
