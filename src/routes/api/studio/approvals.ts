@@ -50,7 +50,7 @@ export const Route = createFileRoute("/api/studio/approvals")({
           // La conversazione dell'approval deve appartenere all'account (isolamento tenant).
           const [own] = (await sql`SELECT a.id FROM studio_approvals a JOIN studio_conversations c ON c.id = a.conversation_id WHERE a.id = ${approvalId} AND c.studio_account_id = ${account.id} LIMIT 1`) as unknown as { id: string }[];
           if (!own) return err("Approval not found", 404);
-          const out = await resolveApproval({ approvalId, approved: b.approved === true, humanNote });
+          const out = await resolveApproval({ approvalId, approved: b.approved === true, humanNote, studioAccountId: account.id });
           return Response.json(out);
         } catch (e) {
           console.error("studio approvals POST error", e);

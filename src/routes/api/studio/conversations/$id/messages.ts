@@ -55,7 +55,7 @@ export const Route = createFileRoute("/api/studio/conversations/$id/messages")({
             await sql`UPDATE studio_conversations SET updated_at = now() WHERE id = ${params.id} AND studio_account_id = ${account.id}`;
             return Response.json({ ok: true, message: ins[0] });
           }
-          const result = await processIncomingMessage({ conversationId: params.id, channel: conv[0].channel, externalId: conv[0].external_id, text });
+          const result = await processIncomingMessage({ conversationId: params.id, channel: conv[0].channel, externalId: conv[0].external_id, studioAccountId: account.id, text });
           const approval = (result.actions as unknown as { approval?: { id: string } }).approval ?? null;
           return Response.json({ reply: result.reply, conversationId: params.id, actions: result.actions, approval });
         } catch (e) {

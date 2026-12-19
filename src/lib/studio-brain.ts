@@ -63,6 +63,8 @@ export interface BrainActions {
     notes?: string;
   };
   requestApproval?: { kind: string; question: string; context: Record<string, unknown> };
+  /** Segnale interno: il bot ha elencato i servizi e attende quale vuole il cliente. */
+  awaitingServiceChoice?: boolean;
 }
 export interface BrainResult {
   reply: string;
@@ -147,7 +149,7 @@ function fmtSlot(d: Date): string {
   const slot = romeParts(d);
   const hhmm = `${String(slot.hour).padStart(2, "0")}:${String(slot.minute).padStart(2, "0")}`;
   if (slot.key === now.key) return `oggi alle ${hhmm}`;
-  const tomorrow = romeParts(new Date(d.getTime() + 86400000));
+  const tomorrow = romeParts(new Date(Date.now() + 86400000));
   if (tomorrow.key === slot.key) return `domani alle ${hhmm}`;
   const wd = new Intl.DateTimeFormat("it-IT", { timeZone: ROME_TZ, day: "numeric", month: "numeric" }).format(d);
   const wdLong = new Intl.DateTimeFormat("it-IT", { timeZone: ROME_TZ, weekday: "long" }).format(d);
@@ -238,31 +240,32 @@ function matchService(services: StudioService[], text: string): { service: Studi
 // ---------------------------------------------------------------------------
 interface ApptRow { id: string; starts_at: Date; duration_minutes: number | null; status: string }
 
-async function findFreeSlots(service: StudioService, hours: Record<string, { open: string; close: string; open_day: boolean }>): Promise<Date[]> {
+async function findFreeSlots(service: StudioService, hours: Record<string, { open: string; close: string; open_day: boolean }>, studioAccountId: string | null): Promise<Date[]> {
   const duration = Math.max(30, service.duration_minutes ?? 60);
   const now = Date.now();
   const horizon = now + 14 * 86400000;
-  const appts = (await sql`SELECT id, starts_at, duration_minutes, status FROM studio_appointments WHERE starts_at > ${new Date(now).toISOString()} AND starts_at < ${new Date(horizon).toISOString()} AND status IN ('pending','confirmed')`) as unknown as ApptRow[];
+  const appts = (await sql`SELECT id, starts_at, duration_minutes, status FROM studio_appointments WHERE studio_account_id = ${studioAccountId} AND starts_at > ${new Date(now).toISOString()} AND starts_at < ${new Date(horizon).toISOString()} AND status IN ('pending','confirmed')`) as unknown as ApptRow[];
+  // Orari sempre "tondi": solo :00 e :30, a partire dal prossimo con almeno 30 min di preavviso.
+  const STEP = 30 * 60000;
+  const first = Math.ceil((now + STEP) / STEP) * STEP;
   const slots: Date[] = [];
-  for (let i = 0; i < 14 * 24 * 2 && slots.length < 2; i++) {
-    const t = new Date(now + i * 30 * 60000);
-    if (t.getTime() > horizon) break;
-    const p = romeParts(t);
+  const daysTaken = new Set<string>();
+  for (let t = first; t <= horizon && slots.length < 2; t += STEP) {
+    const d = new Date(t);
+    const p = romeParts(d);
     const dayKey = WEEKDAY_MAP[p.weekday];
     const bh = hours[dayKey];
     if (!bh || !bh.open_day) continue;
+    // Un solo orario per giorno: i due slot proposti stanno sempre in giorni diversi.
+    if (daysTaken.has(p.key)) continue;
     const cur = p.hour * 60 + p.minute;
     const open = toMin(bh.open);
     const close = toMin(bh.close);
-    // Vuoto all'inizio del giorno? Inizia solo se abbiamo gia' passato l'apertura.
     if (cur < open || cur + duration > close) continue;
-    const free = !appts.some((a) => {
-      const aStart = new Date(a.starts_at);
-      return overlaps(t, duration, aStart, a.duration_minutes ?? duration);
-    });
+    const free = !appts.some((a) => overlaps(d, duration, new Date(a.starts_at), a.duration_minutes ?? duration));
     if (free) {
-      // Evita slot identici a quello appena proposto in stati precedenti? No: proponi comunque.
-      slots.push(t);
+      slots.push(d);
+      daysTaken.add(p.key);
     }
   }
   return slots;
@@ -297,22 +300,30 @@ function pickSlot(slots: Date[], text: string): Date | null {
   if (!slots.length) return null;
   if (slots.length === 1) return slots[0];
   const intent = extractSlotIntent(text);
-  const partsA = romeParts(slots[0]);
-  const partsB = romeParts(slots[1]);
-  if (intent.day === "today" && partsA.key === romeParts(new Date()).key) return slots[0];
-  if (intent.day === "tomorrow" && partsB.key === romeParts(new Date(slots[0].getTime() + 86400000)).key) {
-    if (partsB.key === romeParts(slots[1]).key) return slots[1];
+  const todayKey = romeParts(new Date()).key;
+  const tomorrowKey = romeParts(new Date(Date.now() + 86400000)).key;
+  if (intent.day === "today") {
+    const i = slots.findIndex((s) => romeParts(s).key === todayKey);
+    if (i >= 0) return slots[i];
+  }
+  if (intent.day === "tomorrow") {
+    const i = slots.findIndex((s) => romeParts(s).key === tomorrowKey);
+    if (i >= 0) return slots[i];
   }
   if (intent.day && intent.day !== "today" && intent.day !== "tomorrow") {
-    const wd = romeParts(slots[0]).weekday;
-    if (WEEKDAY_MAP[wd] === intent.day) return slots[0];
-    if (WEEKDAY_MAP[romeParts(slots[1]).weekday] === intent.day) return slots[1];
+    const i = slots.findIndex((s) => WEEKDAY_MAP[romeParts(s).weekday] === intent.day);
+    if (i >= 0) return slots[i];
   }
   if (intent.hour != null) {
-    const dA = Math.abs(partsA.hour * 60 + partsA.minute - (intent.hour * 60 + (intent.minute ?? 0)));
-    const dB = Math.abs(partsB.hour * 60 + partsB.minute - (intent.hour * 60 + (intent.minute ?? 0)));
-    if (dA <= dB) return slots[0];
-    return slots[1];
+    const target = intent.hour * 60 + (intent.minute ?? 0);
+    let best = 0;
+    let bestDiff = Infinity;
+    slots.forEach((s, i) => {
+      const p = romeParts(s);
+      const diff = Math.abs(p.hour * 60 + p.minute - target);
+      if (diff < bestDiff) { bestDiff = diff; best = i; }
+    });
+    return slots[best];
   }
   // "va bene / ok / si / perfetto" → primo slot
   if (/(va bene|va benissimo|ok|okay|si\b|sì|perfetto|perfetta|confermo|conferma|accetto|direi di sì|direi di si)/i.test(text)) return slots[0];
@@ -427,6 +438,7 @@ function sanitizeActions(a: unknown): BrainActions {
 // ---------------------------------------------------------------------------
 interface BrainCtx {
   conversation: { id: string; state: Record<string, unknown>; client_id: string | null; channel: string; external_id: string | null };
+  studioAccountId: string | null;
   client: StudioClientRow | null;
   services: StudioService[];
   settings: Record<string, unknown>;
@@ -438,37 +450,47 @@ export async function processIncomingMessage(opts: {
   conversationId: string;
   channel: string;
   externalId?: string | null;
+  /** Studio dell'account che chiama: se indicato deve combaciare con quello della conversazione. */
+  studioAccountId?: string | null;
   text: string;
 }): Promise<BrainResult> {
   const { conversationId, channel, externalId, text } = opts;
   const msgText = String(text ?? "").trim();
-  const rows = (await sql`SELECT id, state, client_id, channel, external_id, status FROM studio_conversations WHERE id = ${conversationId}`) as unknown as {
-    id: string; state: Record<string, unknown>; client_id: string | null; channel: string; external_id: string | null; status: string;
+  const rows = (await sql`SELECT id, state, client_id, channel, external_id, status, studio_account_id FROM studio_conversations WHERE id = ${conversationId}`) as unknown as {
+    id: string; state: Record<string, unknown>; client_id: string | null; channel: string; external_id: string | null; status: string; studio_account_id: string | null;
   }[];
   if (!rows[0]) throw new Error("conversation not found");
   const conv = rows[0];
+  // Tutto il cervello lavora SOLO nello studio della conversazione.
+  const studioAccountId: string | null = conv.studio_account_id ?? null;
+  if (opts.studioAccountId != null && studioAccountId !== opts.studioAccountId) throw new Error("conversation not found");
 
   const [services] = await Promise.all([
-    sql`SELECT id, name, description, duration_minutes, price_cents, category, payment_link FROM studio_services WHERE active = true ORDER BY sort_order, name`,
+    sql`SELECT id, name, description, duration_minutes, price_cents, category, payment_link FROM studio_services WHERE active = true AND studio_account_id = ${studioAccountId} ORDER BY sort_order, name`,
   ]);
-  const settingsRows = await sql`SELECT key, value FROM studio_settings`;
+  // Settings: righe dello studio + base condivisa storica (studio_account_id NULL); lo studio vince.
+  const settingsRows = await sql`SELECT key, value, studio_account_id FROM studio_settings WHERE studio_account_id = ${studioAccountId} OR studio_account_id IS NULL ORDER BY key ASC`;
   const settings: Record<string, unknown> = {};
-  for (const r of settingsRows as any[]) settings[r.key] = r.value;
-  const customFields = (await sql`SELECT label, field_type, options FROM studio_custom_fields WHERE active = true ORDER BY sort_order`) as unknown as {
+  for (const r of settingsRows as any[]) {
+    if (typeof r.key === "string" && r.key.startsWith("plan:")) continue;
+    if (r.studio_account_id == null && Object.prototype.hasOwnProperty.call(settings, r.key)) continue;
+    settings[r.key] = r.value;
+  }
+  const customFields = (await sql`SELECT label, field_type, options FROM studio_custom_fields WHERE active = true AND studio_account_id = ${studioAccountId} ORDER BY sort_order`) as unknown as {
     label: string; field_type: string; options: string[] | null;
   }[];
-  const history = (await sql`SELECT direction, text FROM studio_messages WHERE conversation_id = ${conversationId} ORDER BY created_at ASC LIMIT 12`) as unknown as { direction: string; text: string }[];
+  const history = (await sql`SELECT direction, text FROM studio_messages WHERE conversation_id = ${conversationId} AND studio_account_id = ${studioAccountId} ORDER BY created_at ASC LIMIT 12`) as unknown as { direction: string; text: string }[];
 
   let client: StudioClientRow | null = null;
   if (conv.client_id) {
-    const cr = await sql`SELECT id, name, phone, email, instagram, custom_fields FROM studio_clients WHERE id = ${conv.client_id} LIMIT 1`;
+    const cr = await sql`SELECT id, name, phone, email, instagram, custom_fields FROM studio_clients WHERE id = ${conv.client_id} AND studio_account_id = ${studioAccountId} LIMIT 1`;
     client = (cr as unknown as StudioClientRow[])[0] ?? null;
   }
 
   // 1. Salva il messaggio IN
-  await sql`INSERT INTO studio_messages (conversation_id, channel, direction, text, payload) VALUES (${conversationId}, ${channel}, 'in', ${msgText}, ${JSON.stringify({ kind: "user" })})`;
+  await sql`INSERT INTO studio_messages (conversation_id, channel, direction, text, payload, studio_account_id) VALUES (${conversationId}, ${channel}, 'in', ${msgText}, ${JSON.stringify({ kind: "user" })}, ${studioAccountId})`;
 
-  const ctx: BrainCtx = { conversation: conv, client, services: services as unknown as StudioService[], settings, customFields, history };
+  const ctx: BrainCtx = { conversation: conv, studioAccountId, client, services: services as unknown as StudioService[], settings, customFields, history };
 
   // 2. LLM se configurato → altrimenti deterministico
   const state = (conv.state && typeof conv.state === "object" ? conv.state : {}) as Record<string, unknown>;
@@ -535,15 +557,17 @@ export async function processIncomingMessage(opts: {
 
   // 3. Persisti: client, stato, messaggio OUT, approvazione
   const clientId = await ensureClient(ctx, channel, externalId ?? null, result, conv);
-  const newState = { ...state, ...(result.actions ? { last: result.actions } : {}) };
+  const newState: Record<string, unknown> = { ...state, ...(result.actions ? { last: result.actions } : {}) };
+  if (result.actions?.awaitingServiceChoice) newState.awaiting_service_choice = true;
+  else if (result.actions?.proposeSlots || result.actions?.createAppointment || result.actions?.requestApproval) delete newState.awaiting_service_choice;
 
-  await sql`INSERT INTO studio_messages (conversation_id, channel, direction, text, payload) VALUES (${conversationId}, ${channel}, 'out', ${result.reply}, ${JSON.stringify({ kind: "bot", actions: result.actions ?? {} })})`;
-  await sql`UPDATE studio_conversations SET state = ${JSON.stringify(newState)}, client_id = COALESCE(${clientId ?? null}, client_id), updated_at = now() WHERE id = ${conversationId}`;
+  await sql`INSERT INTO studio_messages (conversation_id, channel, direction, text, payload, studio_account_id) VALUES (${conversationId}, ${channel}, 'out', ${result.reply}, ${JSON.stringify({ kind: "bot", actions: result.actions ?? {} })}, ${studioAccountId})`;
+  await sql`UPDATE studio_conversations SET state = ${JSON.stringify(newState)}, client_id = COALESCE(${clientId ?? null}, client_id), updated_at = now() WHERE id = ${conversationId} AND studio_account_id = ${studioAccountId}`;
 
   let approvalId: string | null = null;
   if (result.actions?.requestApproval) {
     const ra = result.actions.requestApproval;
-    const rows2 = await sql`INSERT INTO studio_approvals (conversation_id, kind, question, context, status) VALUES (${conversationId}, ${ra.kind}, ${ra.question}, ${JSON.stringify(ra.context)}, 'pending') RETURNING id`;
+    const rows2 = await sql`INSERT INTO studio_approvals (conversation_id, kind, question, context, status, studio_account_id) VALUES (${conversationId}, ${ra.kind}, ${ra.question}, ${JSON.stringify(ra.context)}, 'pending', ${studioAccountId}) RETURNING id`;
     approvalId = (rows2 as unknown as { id: string }[])[0]?.id ?? null;
   }
   if (result.actions?.createAppointment) {
@@ -551,9 +575,16 @@ export async function processIncomingMessage(opts: {
     // Guardia anti-allucinazione LLM: solo UUID validi possono finire nelle FK.
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const safeSvcId = UUID_RE.test(ca.serviceId) ? ca.serviceId : null;
-    const finalClientId = (ca.clientId && UUID_RE.test(ca.clientId) ? ca.clientId : null) ?? clientId ?? null;
-    if (safeSvcId && finalClientId) {
-      await sql`INSERT INTO studio_appointments (client_id, service_id, starts_at, duration_minutes, status, notes) VALUES (${finalClientId}, ${safeSvcId}, ${ca.startsAt}, ${ca.durationMinutes}, ${ca.status}, ${ca.notes ?? null})`;
+    // Servizio e cliente devono appartenere allo studio della conversazione.
+    const svcOwn = safeSvcId ? ctx.services.some((s) => s.id === safeSvcId) : false;
+    let llmClientId: string | null = null;
+    if (ca.clientId && UUID_RE.test(ca.clientId) && ca.clientId !== clientId) {
+      const [own] = (await sql`SELECT id FROM studio_clients WHERE id = ${ca.clientId} AND studio_account_id = ${studioAccountId} LIMIT 1`) as unknown as { id: string }[];
+      llmClientId = own?.id ?? null;
+    }
+    const finalClientId = llmClientId ?? clientId ?? null;
+    if (safeSvcId && svcOwn && finalClientId) {
+      await sql`INSERT INTO studio_appointments (client_id, service_id, starts_at, duration_minutes, status, notes, studio_account_id) VALUES (${finalClientId}, ${safeSvcId}, ${ca.startsAt}, ${ca.durationMinutes}, ${ca.status}, ${ca.notes ?? null}, ${studioAccountId})`;
     }
   }
   return { reply: result.reply, actions: { ...result.actions, ...(approvalId ? { approval: { id: approvalId } } : {}) } as BrainActions };
@@ -575,7 +606,7 @@ function buildSystemPrompt(ctx: BrainCtx): string {
     `LISTINO:\n${services || "- nessun servizio configurato"}`,
     `ORARI DI LAVORO: ${hours || "lun-ven 09:00-18:00"}`,
     `ISTRUZIONI TITOLARE: ${aiIns}`,
-    "Compito: comprendi la richiesta del cliente, aggiorna la sua anagrafica, proponi 2 orari liberi (oggi/domani prima), conferma prenotazioni, e se non sei sicuro dichiara che serve l'approvazione umana.",
+    "Compito: comprendi la richiesta del cliente, aggiorna la sua anagrafica, proponi 2 orari liberi in giorni diversi e sempre a :00 o :30, conferma prenotazioni, e se non sei sicuro dichiara che serve l'approvazione umana.",
     'Rispondi SOLO con JSON in questo formato esatto: {"reply": "testo della risposta", "actions": {"updateClient": {"name":"...","phone":"...","email":"...","instagram":"...","custom_fields":{}}, "proposeSlots": {"serviceId":"...","startsA":"ISO","startsB":"ISO","durationMinutes":60}, "createAppointment": {"clientId":"...","serviceId":"...","startsAt":"ISO","durationMinutes":60,"status":"pending"}, "requestApproval": {"kind":"unknown_service|schedule_slots|confirm_booking|free_text|other","question":"...","context":{}}}}',
     "Includi solo le azioni necessarie (omissis le altre). Per proposta orari usa formato ISO.",
   ].join("\n");
@@ -601,8 +632,8 @@ async function deterministicRespond(ctx: BrainCtx, text: string): Promise<BrainR
 
   // Saluto puro / primo contatto senza servizio
   const isGreeting = /^(ciao|salve|buongiorno|buonasera|buon pomeriggio|hey|ehi|si|no)\b/i.test(lines) && !containsAny(text, ["prenotar", "vorrei", "appuntamento", "servizio", "ciglia", "unghie", "massaggio"]);
-  if (isGreeting && !state.pending_service && !state.draft) {
-    const svc = ctx.services.map((s) => s.name).join(", ");
+  if (isGreeting && !state.pending_service && !state.draft && state.awaiting_service_choice !== true) {
+    const svc = ctx.services.map((s) => s.name).join(", ") || "al momento nessun servizio prenotabile online";
     return {
       reply: `Ciao! Benvenuto/a in ${ctx.settings.studio_name ? `"${ctx.settings.studio_name}"` : "studio"}. Sono l'assistente automatico dello studio: ti aiuto a prenotare il tuo appuntamento. Per trasparenza, i tuoi messaggi vengono letti da un assistente automatico; se preferisci parlare con una persona, scrivi "umano" e ti mettiamo subito in contatto con il nostro staff. I tuoi dati sono trattati secondo la nostra informativa privacy (puoi chiedermela in qualsiasi momento). I nostri servizi: ${svc}. Dimmi cosa desideri e in quale giorno preferisci.`,
       actions: { updateClient: Object.keys(updateClient).length ? updateClient : undefined },
@@ -634,8 +665,27 @@ async function deterministicRespond(ctx: BrainCtx, text: string): Promise<BrainR
   }
 
   if (!service) {
-    // Nessun servizio riconosciuto e non è una scelta di slot → passa al titolare
-    return needsApproval(ctx, "unknown_service", `Non riesco a capire che servizio chiede il cliente: "${text}". Servizi disponibili: ${ctx.services.map((s) => s.name).join(", ")}.`, { lastMessage: text }, `Cerco di capire meglio: di quale servizio hai bisogno? Intanto passo la tua richiesta al titolare così ti rispondiamo nel modo giusto${updateClient.name ? `, ${updateClient.name}` : ""}.${Object.keys(updateClient).length ? " Ho aggiornato i tuoi dati." : ""}`);
+    const upd = Object.keys(updateClient).length ? updateClient : undefined;
+    if (!ctx.services.length) {
+      // Studio senza servizi attivi: dirlo e passare al titolare.
+      return {
+        reply: `Grazie per il messaggio! Al momento lo studio non ha servizi prenotabili online, quindi non posso fissare un appuntamento da solo: ho avvisato il titolare che ti ricontatterà al più presto.${upd?.name ? ` Grazie ${upd.name}, ho aggiornato i tuoi dati.` : ""}`,
+        actions: {
+          updateClient: upd,
+          requestApproval: {
+            kind: "unknown_service",
+            question: `Il cliente scrive "${text}" ma lo studio non ha servizi attivi configurati.`,
+            context: { lastMessage: text },
+          },
+        },
+      };
+    }
+    // Non riconosciuto: elenca i servizi attivi dello studio e chiedi quale vuole.
+    const list = ctx.services.map((s) => `• ${s.name} (${s.duration_minutes ?? 60} min)`).join("\n");
+    return {
+      reply: `Per aiutarti a prenotare, dimmi quale servizio ti interessa. I nostri servizi:\n${list}\nQuale vuoi prenotare?`,
+      actions: { updateClient: upd, awaitingServiceChoice: true },
+    };
   }
 
   // Ambiguity → approvazione umana (unknown_service)
@@ -665,9 +715,9 @@ async function deterministicRespond(ctx: BrainCtx, text: string): Promise<BrainR
   return proposeSlotsReply(ctx, service, hours, updateClient);
 }
 
-async function awaitFreeSlotsSafely(_ctx: BrainCtx, service: StudioService, hours: Record<string, { open: string; close: string; open_day: boolean }>): Promise<Date[]> {
+async function awaitFreeSlotsSafely(ctx: BrainCtx, service: StudioService, hours: Record<string, { open: string; close: string; open_day: boolean }>): Promise<Date[]> {
   try {
-    return await findFreeSlots(service, hours);
+    return await findFreeSlots(service, hours, ctx.studioAccountId);
   } catch (e) {
     console.error("studio brain slots error", e);
     return [];
@@ -732,31 +782,32 @@ function needsApproval(_ctx: BrainCtx, kind: string, question: string, context: 
 // ---------------------------------------------------------------------------
 async function ensureClient(ctx: BrainCtx, channel: string, externalId: string | null, result: BrainResult, conv: { client_id: string | null }): Promise<string | null> {
   const upd = result.actions?.updateClient;
+  const acc = ctx.studioAccountId;
   if (conv.client_id) {
     // Aggiorna campi se estratti
     // NOTE: statement espliciti — il wrapper ~/db (src/db.ts) non espone un metodo query
     // dinamico e i tagged template neon non permettono SQL composto (i frammenti
     // diventerebbero parametri $N). L'appuntamento esistente (fetch/appuntamenti dynamic-set)
     // e' stato quindi sostituito con UPDATE espliciti per campo.
-    if (upd?.name) await sql`UPDATE studio_clients SET name = ${upd.name}, updated_at = now() WHERE id = ${conv.client_id}`;
-    if (upd?.phone) await sql`UPDATE studio_clients SET phone = ${upd.phone}, updated_at = now() WHERE id = ${conv.client_id}`;
-    if (upd?.email) await sql`UPDATE studio_clients SET email = ${upd.email}, updated_at = now() WHERE id = ${conv.client_id}`;
-    if (upd?.instagram) await sql`UPDATE studio_clients SET instagram = ${upd.instagram}, updated_at = now() WHERE id = ${conv.client_id}`;
+    if (upd?.name) await sql`UPDATE studio_clients SET name = ${upd.name}, updated_at = now() WHERE id = ${conv.client_id} AND studio_account_id = ${acc}`;
+    if (upd?.phone) await sql`UPDATE studio_clients SET phone = ${upd.phone}, updated_at = now() WHERE id = ${conv.client_id} AND studio_account_id = ${acc}`;
+    if (upd?.email) await sql`UPDATE studio_clients SET email = ${upd.email}, updated_at = now() WHERE id = ${conv.client_id} AND studio_account_id = ${acc}`;
+    if (upd?.instagram) await sql`UPDATE studio_clients SET instagram = ${upd.instagram}, updated_at = now() WHERE id = ${conv.client_id} AND studio_account_id = ${acc}`;
     if (upd?.custom_fields && Object.keys(upd.custom_fields).length) {
       const cur = (ctx.client?.custom_fields ?? {}) as Record<string, unknown>;
-      await sql`UPDATE studio_clients SET custom_fields = ${JSON.stringify({ ...cur, ...upd.custom_fields })}::jsonb, updated_at = now() WHERE id = ${conv.client_id}`;
+      await sql`UPDATE studio_clients SET custom_fields = ${JSON.stringify({ ...cur, ...upd.custom_fields })}::jsonb, updated_at = now() WHERE id = ${conv.client_id} AND studio_account_id = ${acc}`;
     }
     return conv.client_id;
   }
   // Nessun cliente collegato → cerca per external_id nei custom_fields (source=channel), altrimenti crea
   const byExt = externalId
-    ? await sql`SELECT id FROM studio_clients WHERE source = ${channel} AND custom_fields->>'external_id' = ${externalId} LIMIT 1`
+    ? await sql`SELECT id FROM studio_clients WHERE source = ${channel} AND custom_fields->>'external_id' = ${externalId} AND studio_account_id = ${acc} LIMIT 1`
     : [];
   if ((byExt as unknown as { id: string }[])[0]) return (byExt as unknown as { id: string }[])[0].id;
   const name = upd?.name ?? (externalId ? `Cliente ${externalId.slice(0, 12)}` : "Cliente chat");
   const cf: Record<string, unknown> = { external_id: externalId ?? null };
   if (upd?.custom_fields && Object.keys(upd.custom_fields).length) Object.assign(cf, upd.custom_fields);
-  const created = await sql`INSERT INTO studio_clients (name, phone, email, instagram, custom_fields, source) VALUES (${name}, ${upd?.phone ?? null}, ${upd?.email ?? null}, ${upd?.instagram ?? null}, ${JSON.stringify(cf)}, ${channel}) RETURNING id`;
+  const created = await sql`INSERT INTO studio_clients (name, phone, email, instagram, custom_fields, source, studio_account_id) VALUES (${name}, ${upd?.phone ?? null}, ${upd?.email ?? null}, ${upd?.instagram ?? null}, ${JSON.stringify(cf)}, ${channel}, ${acc}) RETURNING id`;
   return (created as unknown as { id: string }[])[0]?.id ?? null;
 }
 
@@ -766,15 +817,17 @@ async function ensureClient(ctx: BrainCtx, channel: string, externalId: string |
 const APPROVAL_KINDS = ["unknown_service", "schedule_slots", "confirm_booking", "free_text", "other"];
 const APPROVAL_STATUSES = ["pending", "approved", "rejected", "done"];
 
-export async function resolveApproval(opts: { approvalId: string; approved: boolean; humanNote?: string | null }): Promise<{
+export async function resolveApproval(opts: { approvalId: string; approved: boolean; humanNote?: string | null; studioAccountId?: string | null }): Promise<{
   ok: boolean; approvalStatus: string; outMessage?: string;
 }> {
   const { approvalId, approved, humanNote } = opts;
-  const rows = (await sql`SELECT * FROM studio_approvals WHERE id = ${approvalId}`) as unknown as {
-    id: string; conversation_id: string; kind: string; question: string; context: Record<string, unknown>; status: string; human_note: string | null;
+  const rows = (await sql`SELECT a.*, c.studio_account_id AS studio_account_id FROM studio_approvals a JOIN studio_conversations c ON c.id = a.conversation_id WHERE a.id = ${approvalId}`) as unknown as {
+    id: string; conversation_id: string; kind: string; question: string; context: Record<string, unknown>; status: string; human_note: string | null; studio_account_id: string | null;
   }[];
   const appr = rows[0];
   if (!appr) throw new Error("approval not found");
+  const studioAccountId: string | null = appr.studio_account_id ?? null;
+  if (opts.studioAccountId != null && studioAccountId !== opts.studioAccountId) throw new Error("approval not found");
   if (appr.status !== "pending") throw new Error("approval already resolved");
 
   const ctx = (appr.context && typeof appr.context === "object" ? appr.context : {}) as Record<string, unknown>;
@@ -785,19 +838,22 @@ export async function resolveApproval(opts: { approvalId: string; approved: bool
   if (approved) {
     // Se c'è un draft di appuntamento → crea/appuntamento confermato
     if (appr.kind === "confirm_booking" && draft?.serviceId) {
-      const conv = (await sql`SELECT client_id, channel FROM studio_conversations WHERE id = ${appr.conversation_id}`) as unknown as { client_id: string | null; channel: string }[];
+      const conv = (await sql`SELECT client_id, channel FROM studio_conversations WHERE id = ${appr.conversation_id} AND studio_account_id = ${studioAccountId}`) as unknown as { client_id: string | null; channel: string }[];
       const clientId = conv[0]?.client_id ?? null;
       const startsAt = draft.startsAt ? String(draft.startsAt) : new Date().toISOString();
-      const svc = (await sql`SELECT name, duration_minutes, payment_link FROM studio_services WHERE id = ${draft.serviceId} LIMIT 1`) as unknown as { name: string; duration_minutes: number | null; payment_link: string | null }[];
+      const svc = (await sql`SELECT name, duration_minutes, payment_link FROM studio_services WHERE id = ${draft.serviceId} AND studio_account_id = ${studioAccountId} LIMIT 1`) as unknown as { name: string; duration_minutes: number | null; payment_link: string | null }[];
       const name = svc[0]?.name ?? "il servizio";
       const duration = typeof draft.durationMinutes === "number" ? draft.durationMinutes : (svc[0]?.duration_minutes ?? 60);
       let apptId: string | null = null;
-      if (clientId) {
-        const __ins = (await sql`INSERT INTO studio_appointments (client_id, service_id, starts_at, duration_minutes, status, notes) VALUES (${clientId}, ${draft.serviceId}, ${startsAt}, ${duration}, 'confirmed', ${note ? note : "Confermato dal titolare (AI)"}) RETURNING id`) as unknown as { id: string }[];
+      if (clientId && svc[0]) {
+        const __ins = (await sql`INSERT INTO studio_appointments (client_id, service_id, starts_at, duration_minutes, status, notes, studio_account_id) VALUES (${clientId}, ${draft.serviceId}, ${startsAt}, ${duration}, 'confirmed', ${note ? note : "Confermato dal titolare (AI)"}, ${studioAccountId}) RETURNING id`) as unknown as { id: string }[];
         apptId = __ins[0]?.id ?? null;
       }
       const pay = svc[0]?.payment_link ? `\nPuoi pagare qui: ${svc[0].payment_link}` : "";
-      outMessage = `Confermo la tua prenotazione per ${name}: ${new Date(startsAt).toLocaleString("it-IT", { timeZone: ROME_TZ, weekday: "long", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" })} (durata ${duration} min).${pay}\n${note ? `Nota del titolare: ${note}` : ""}`;
+      // Servizio non trovato nello studio della conversazione → nessuna conferma di appuntamento.
+      outMessage = svc[0]
+        ? `Confermo la tua prenotazione per ${name}: ${new Date(startsAt).toLocaleString("it-IT", { timeZone: ROME_TZ, weekday: "long", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" })} (durata ${duration} min).${pay}\n${note ? `Nota del titolare: ${note}` : ""}`
+        : (note || defaultApprovalReply(appr.kind, approved));
       if (apptId) {
         try {
           const __ics = await ensureAppointmentIcsToken(apptId);
@@ -811,8 +867,8 @@ export async function resolveApproval(opts: { approvalId: string; approved: bool
     outMessage = note || defaultApprovalReply(appr.kind, false);
   }
 
-  await sql`INSERT INTO studio_messages (conversation_id, channel, direction, text, payload) SELECT conversation_id, (SELECT channel FROM studio_conversations WHERE id = ${appr.conversation_id}), 'out', ${outMessage}, ${JSON.stringify({ kind: "human" })} FROM studio_approvals WHERE id = ${appr.id} RETURNING id`;
-  await sql`UPDATE studio_approvals SET status = ${approved ? "approved" : "rejected"}, human_note = COALESCE(${note || null}, human_note), resolved_at = now() WHERE id = ${appr.id}`;
+  await sql`INSERT INTO studio_messages (conversation_id, channel, direction, text, payload, studio_account_id) SELECT conversation_id, (SELECT channel FROM studio_conversations WHERE id = ${appr.conversation_id}), 'out', ${outMessage}, ${JSON.stringify({ kind: "human" })}, ${studioAccountId} FROM studio_approvals WHERE id = ${appr.id} AND studio_account_id = ${studioAccountId} RETURNING id`;
+  await sql`UPDATE studio_approvals SET status = ${approved ? "approved" : "rejected"}, human_note = COALESCE(${note || null}, human_note), resolved_at = now() WHERE id = ${appr.id} AND studio_account_id = ${studioAccountId}`;
   return { ok: true, approvalStatus: approved ? "approved" : "rejected", outMessage };
 }
 

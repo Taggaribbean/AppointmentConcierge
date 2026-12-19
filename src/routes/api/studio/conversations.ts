@@ -61,7 +61,7 @@ export const Route = createFileRoute("/api/studio/conversations")({
             const ins = (await sql`INSERT INTO studio_conversations (channel, external_id, state, status, studio_account_id) VALUES (${channel}, ${externalId}, ${JSON.stringify({})}, 'active', ${account.id}) RETURNING id`) as unknown as { id: string }[];
             conversationId = ins[0].id;
           }
-          const result = await processIncomingMessage({ conversationId, channel, externalId, text });
+          const result = await processIncomingMessage({ conversationId, channel, externalId, studioAccountId: account.id, text });
           const approval = (result.actions as unknown as { approval?: { id: string } }).approval ?? null;
           return Response.json({ reply: result.reply, conversationId, actions: result.actions, approval });
         } catch (e) {
