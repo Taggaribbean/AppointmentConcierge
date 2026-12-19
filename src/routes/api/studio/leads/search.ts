@@ -127,6 +127,10 @@ export const Route = createFileRoute("/api/studio/leads/search")({
             webQueries: outcome.webQueries,
             webQueriesCapped: outcome.webQueriesCapped,
             webAnswers: outcome.webAnswers,
+            // Modello: domanda riformulata + filtro buyer sui risultati web.
+            webRewrittenQueries: outcome.webRewrittenQueries,
+            webLlmUsed: outcome.webLlmUsed,
+            webLlmDropped: outcome.webLlmDropped,
             // "Istruzioni per la ricerca": applicate e quanti risultati scartati.
             instructionsApplied: outcome.instructionsApplied,
             instructionsDropped: outcome.instructionsDropped,

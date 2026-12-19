@@ -76,6 +76,10 @@ interface SearchResponse {
   webQueries?: number;
   webQueriesCapped?: boolean;
   webAnswers?: string[];
+  /** Modello: domanda riformulata in ricerche e filtro buyer sui risultati web. */
+  webRewrittenQueries?: number;
+  webLlmUsed?: boolean;
+  webLlmDropped?: number;
   /** "Istruzioni per la ricerca": applicate e risultati scartati (venditori). */
   instructionsApplied?: boolean;
   instructionsDropped?: number;
@@ -233,12 +237,19 @@ export function LeadsTab() {
       // Le istruzioni del titolare: diciamo che sono state usate e quanti
       // risultati sono stati scartati perché vendono corsi.
       // Cosa è stato cercato: la query espansa (frase + termini) o la domanda.
-      const queriesNote = r.webQueries
-        ? r.webAnswers?.length
-          ? ` Ricerca diretta della risposta (${r.webQueries} ricerche).`
-          : ` Ricerche: ${r.webQueries} (frase + termini)${r.webQueriesCapped ? " — limite raggiunto" : ""}.`
-        : "";
+      const queriesNote = r.webRewrittenQueries
+        ? ` Domanda riformulata in ${r.webRewrittenQueries} ricerche.`
+        : r.webQueries
+          ? r.webAnswers?.length
+            ? ` Ricerca diretta della risposta (${r.webQueries} ricerche).`
+            : ` Ricerche: ${r.webQueries} (frase + termini)${r.webQueriesCapped ? " — limite raggiunto" : ""}.`
+          : "";
       setAnswers(r.webAnswers ?? []);
+      const llmWebNote = r.webLlmUsed
+        ? r.webLlmDropped
+          ? ` Filtro AI sui risultati web: ${r.webLlmDropped} scartati perché vendono corsi.`
+          : " Filtro AI sui risultati web attivo: nessun venditore trovato."
+        : "";
       const instructionsNote = r.instructionsApplied
         ? r.instructionsDropped
           ? ` Istruzioni applicate: ${r.instructionsDropped} risultati scartati perché vendono corsi.`
@@ -255,6 +266,7 @@ export function LeadsTab() {
             : `Ricerca completata: ${r.fetched} risultati letti${webNote}, ${r.requestsFound} pertinenti, ` +
               `nessuna nuova lead (le richieste trovate erano già in elenco). Prova a cambiare le parole chiave.`) +
             queriesNote +
+            llmWebNote +
             instructionsNote +
             (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
@@ -266,6 +278,7 @@ export function LeadsTab() {
             (r.duplicates ? `, ${r.duplicates} già presenti` : "") +
             (r.llmUsed ? " — filtro AI attivo." : ".") +
             queriesNote +
+            llmWebNote +
             instructionsNote +
             (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
