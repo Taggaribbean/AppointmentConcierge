@@ -17,6 +17,10 @@ export interface SocialConnections {
     app_secret: string;
     // Pagina Facebook collegata con "Connetti con Meta" (OAuth).
     page_id?: string;
+    page_name?: string;
+    // Numero WhatsApp Business (display) restituito da Meta, se concesso.
+    display_phone_number?: string;
+    verified_name?: string;
   };
   instagram: {
     username: string;
@@ -25,12 +29,13 @@ export interface SocialConnections {
     app_id: string;
     app_secret: string;
     page_id?: string;
+    page_name?: string;
   };
 }
 
 const EMPTY: SocialConnections = {
-  whatsapp: { waba_id: "", phone_number_id: "", access_token: "", app_id: "", app_secret: "", page_id: "" },
-  instagram: { username: "", user_id: "", access_token: "", app_id: "", app_secret: "", page_id: "" },
+  whatsapp: { waba_id: "", phone_number_id: "", access_token: "", app_id: "", app_secret: "", page_id: "", page_name: "", display_phone_number: "", verified_name: "" },
+  instagram: { username: "", user_id: "", access_token: "", app_id: "", app_secret: "", page_id: "", page_name: "" },
 };
 
 const hasSecret = (o: { access_token?: string; app_secret?: string }) =>
@@ -141,6 +146,10 @@ export function ConnectionsTab() {
               app_id: typeof w.app_id === "string" ? w.app_id : "",
               app_secret: "", // campo password: mai riscaricato
               page_id: typeof w.page_id === "string" ? w.page_id : "",
+              page_name: typeof w.page_name === "string" ? w.page_name : "",
+              display_phone_number:
+                typeof w.display_phone_number === "string" ? w.display_phone_number : "",
+              verified_name: typeof w.verified_name === "string" ? w.verified_name : "",
             },
             instagram: {
               username: typeof ig.username === "string" ? ig.username : "",
@@ -149,6 +158,7 @@ export function ConnectionsTab() {
               app_id: typeof ig.app_id === "string" ? ig.app_id : "",
               app_secret: "",
               page_id: typeof ig.page_id === "string" ? ig.page_id : "",
+              page_name: typeof ig.page_name === "string" ? ig.page_name : "",
             },
           });
           setSavedSecrets({
@@ -194,6 +204,9 @@ export function ConnectionsTab() {
           app_id: conn.whatsapp.app_id.trim(),
           app_secret: waSecret,
           page_id: (conn.whatsapp.page_id ?? "").trim(),
+          page_name: (conn.whatsapp.page_name ?? "").trim(),
+          display_phone_number: (conn.whatsapp.display_phone_number ?? "").trim(),
+          verified_name: (conn.whatsapp.verified_name ?? "").trim(),
         },
         instagram: {
           username: conn.instagram.username.trim(),
@@ -203,6 +216,7 @@ export function ConnectionsTab() {
           app_id: conn.instagram.app_id.trim() || conn.whatsapp.app_id.trim(),
           app_secret: igSecret,
           page_id: (conn.instagram.page_id ?? "").trim(),
+          page_name: (conn.instagram.page_name ?? "").trim(),
         },
       };
       await api("/api/studio/settings", {
@@ -278,7 +292,13 @@ export function ConnectionsTab() {
       ) : (
         <div className="space-y-6">
           {hasSession && (
-            <MetaConnectCard busy={metaBusy} onConnect={startMetaConnect} />
+            <MetaConnectCard
+              busy={metaBusy}
+              onConnect={startMetaConnect}
+              conn={conn}
+              waConnected={waConnected}
+              igConnected={igConnected}
+            />
           )}
           <AssistedCard />
           <WhatsAppCard
@@ -602,10 +622,22 @@ function InstagramCard({
 function MetaConnectCard({
   busy,
   onConnect,
+  conn,
+  waConnected,
+  igConnected,
 }: {
   busy: boolean;
   onConnect: () => void;
+  conn: SocialConnections;
+  waConnected: boolean;
+  igConnected: boolean;
 }) {
+  const pageName = (conn.whatsapp.page_name || conn.instagram.page_name || "").trim();
+  const pageId = (conn.whatsapp.page_id || conn.instagram.page_id || "").trim();
+  const igHandle = conn.instagram.username.trim();
+  const waNumber = (conn.whatsapp.display_phone_number || "").trim();
+  const waId = (conn.whatsapp.phone_number_id || "").trim();
+  const waLabel = (conn.whatsapp.verified_name || "").trim();
   return (
     <div className="rounded-xl border-2 border-blue-300 bg-blue-50 p-5">
       <div className="flex flex-wrap items-center gap-3">
@@ -627,6 +659,31 @@ function MetaConnectCard({
           {busy ? "Apertura di Facebook…" : "Connetti con Meta"}
         </button>
       </div>
+      {(waConnected || igConnected) && (
+        <div className="mt-4 rounded-xl bg-white p-4 text-sm">
+          <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Collegamento attivo
+          </p>
+          <ul className="space-y-1.5 text-slate-700">
+            <li>
+              <span className="font-semibold text-slate-900">Pagina Facebook:</span>{" "}
+              {pageName || (pageId ? `ID ${pageId}` : "—")}
+            </li>
+            <li>
+              <span className="font-semibold text-slate-900">Instagram:</span>{" "}
+              {igHandle ? `@${igHandle}` : conn.instagram.user_id ? `ID ${conn.instagram.user_id}` : "—"}
+            </li>
+            <li>
+              <span className="font-semibold text-slate-900">WhatsApp Business:</span>{" "}
+              {waNumber || waId
+                ? `${waNumber || waId}${waLabel ? ` (${waLabel})` : ""}`
+                : waConnected
+                  ? "Meta non ha concesso l\u2019accesso WhatsApp: inserisci WABA ID e Phone Number ID a mano qui sotto."
+                  : "—"}
+            </li>
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

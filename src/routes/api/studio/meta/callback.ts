@@ -3,6 +3,8 @@ import {
   META_CONFIG_MISSING_MESSAGE,
   consumeMetaState,
   exchangeCodeForToken,
+  fetchPageName,
+  fetchWhatsAppInfo,
   listPages,
   metaConfig,
   pickPage,
@@ -93,17 +95,24 @@ export const Route = createFileRoute("/api/studio/meta/callback")({
                 "Meta non ha fornito il token della Pagina. Verifica di essere amministratore della Pagina e riprova.",
             });
           }
+          // Nome Pagina: di norma già in page.name; fallback con il page token.
+          const pageName = page.name || (await fetchPageName(page.id, page.access_token));
+          // Account WhatsApp Business + numero: best effort, null se Meta non
+          // concede l'accesso (scope attuali) — il collegamento resta valido.
+          const whatsapp = await fetchWhatsAppInfo(page.id, page.access_token);
           await saveMetaConnection(accountId, {
             pageId: page.id,
+            pageName,
             igId: ig?.id ?? "",
             igUsername: ig?.username ?? "",
             pageAccessToken: page.access_token,
             appId: cfg.appId,
             appSecret: cfg.appSecret,
+            whatsapp,
           });
           return backToStudio(redirectUri, {
             meta: "connected",
-            page: page.name ?? "",
+            page: pageName,
           });
         } catch (e) {
           console.error("studio meta callback error", e);
