@@ -15,6 +15,8 @@ export interface SocialConnections {
     access_token: string;
     app_id: string;
     app_secret: string;
+    // Pagina Facebook collegata con "Connetti con Meta" (OAuth).
+    page_id?: string;
   };
   instagram: {
     username: string;
@@ -22,12 +24,13 @@ export interface SocialConnections {
     access_token: string;
     app_id: string;
     app_secret: string;
+    page_id?: string;
   };
 }
 
 const EMPTY: SocialConnections = {
-  whatsapp: { waba_id: "", phone_number_id: "", access_token: "", app_id: "", app_secret: "" },
-  instagram: { username: "", user_id: "", access_token: "", app_id: "", app_secret: "" },
+  whatsapp: { waba_id: "", phone_number_id: "", access_token: "", app_id: "", app_secret: "", page_id: "" },
+  instagram: { username: "", user_id: "", access_token: "", app_id: "", app_secret: "", page_id: "" },
 };
 
 const hasSecret = (o: { access_token?: string; app_secret?: string }) =>
@@ -62,6 +65,50 @@ export function ConnectionsTab() {
       ? null
       : true,
   );
+  // Esito del ritorno da "Connetti con Meta" (/api/studio/meta/callback
+  // redirige qui con ?meta=connected|error): messaggio una tantum, poi l'URL
+  // torna pulito.
+  const [metaMsg, setMetaMsg] = useState("");
+  const [metaErr, setMetaErr] = useState("");
+  const [metaBusy, setMetaBusy] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const q = new URLSearchParams(window.location.search);
+    const meta = q.get("meta");
+    if (!meta) return;
+    if (meta === "connected") {
+      const page = q.get("page");
+      setMetaMsg(
+        page
+          ? `Meta collegato: WhatsApp e Instagram sono connessi alla Pagina \u201c${page}\u201d.`
+          : "Meta collegato: WhatsApp e Instagram sono connessi.",
+      );
+    } else if (meta === "error") {
+      setMetaErr(q.get("reason") || "Connessione con Meta non riuscita. Riprova.");
+    }
+    q.delete("meta");
+    q.delete("reason");
+    q.delete("page");
+    const rest = q.toString();
+    window.history.replaceState(
+      {},
+      "",
+      `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`,
+    );
+  }, []);
+
+  const startMetaConnect = async () => {
+    setMetaBusy(true);
+    setMetaErr("");
+    setMetaMsg("");
+    try {
+      const d = await api<{ url: string }>("/api/studio/meta/connect");
+      window.location.href = d.url;
+    } catch (e) {
+      setMetaErr((e as Error).message);
+      setMetaBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!hasSession) return;
@@ -93,6 +140,7 @@ export function ConnectionsTab() {
               access_token: "", // campo password: mai riscaricato
               app_id: typeof w.app_id === "string" ? w.app_id : "",
               app_secret: "", // campo password: mai riscaricato
+              page_id: typeof w.page_id === "string" ? w.page_id : "",
             },
             instagram: {
               username: typeof ig.username === "string" ? ig.username : "",
@@ -100,6 +148,7 @@ export function ConnectionsTab() {
               access_token: "",
               app_id: typeof ig.app_id === "string" ? ig.app_id : "",
               app_secret: "",
+              page_id: typeof ig.page_id === "string" ? ig.page_id : "",
             },
           });
           setSavedSecrets({
@@ -144,6 +193,7 @@ export function ConnectionsTab() {
           access_token: waToken,
           app_id: conn.whatsapp.app_id.trim(),
           app_secret: waSecret,
+          page_id: (conn.whatsapp.page_id ?? "").trim(),
         },
         instagram: {
           username: conn.instagram.username.trim(),
@@ -152,6 +202,7 @@ export function ConnectionsTab() {
           // App ID riusato da WhatsApp se lasciato vuoto
           app_id: conn.instagram.app_id.trim() || conn.whatsapp.app_id.trim(),
           app_secret: igSecret,
+          page_id: (conn.instagram.page_id ?? "").trim(),
         },
       };
       await api("/api/studio/settings", {
@@ -207,6 +258,8 @@ export function ConnectionsTab() {
       </div>
       <ErrorNote message={error} />
       <SuccessNote message={saved} />
+      <ErrorNote message={metaErr} />
+      <SuccessNote message={metaMsg} />
       {loading ? (
         <p className="py-10 text-center text-slate-400">Caricamento…</p>
       ) : hasSession && legalOk === false ? (
@@ -224,6 +277,9 @@ export function ConnectionsTab() {
         </div>
       ) : (
         <div className="space-y-6">
+          {hasSession && (
+            <MetaConnectCard busy={metaBusy} onConnect={startMetaConnect} />
+          )}
           <AssistedCard />
           <WhatsAppCard
             conn={conn}
@@ -539,6 +595,38 @@ function InstagramCard({
           },
         ]}
       />
+    </div>
+  );
+}
+
+function MetaConnectCard({
+  busy,
+  onConnect,
+}: {
+  busy: boolean;
+  onConnect: () => void;
+}) {
+  return (
+    <div className="rounded-xl border-2 border-blue-300 bg-blue-50 p-5">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-2xl">🔗</span>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-lg font-bold text-slate-900">Connetti con Meta</h3>
+          <p className="text-sm text-slate-600">
+            Un solo accesso a Facebook: collega in automatico la tua Pagina e l&apos;account
+            Instagram business (token della Pagina, ID e username), senza copiare credenziali.
+            Dopo il collegamento potrai sempre ritoccare i campi qui sotto.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onConnect}
+          disabled={busy}
+          className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:opacity-60"
+        >
+          {busy ? "Apertura di Facebook…" : "Connetti con Meta"}
+        </button>
+      </div>
     </div>
   );
 }
