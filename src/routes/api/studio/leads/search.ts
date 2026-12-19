@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { sql } from "~/db";
 import {
   getLeadGenSettings,
+  normalizeLeadInstructions,
   requireStudioAccount,
   saveLeadGenSettings,
   searchSubitoLeads,
@@ -13,9 +14,10 @@ const err = (m: string, s = 400) => Response.json({ error: m }, { status: s });
 
 /**
  * POST /api/studio/leads/search
- * Body (tutti opzionali): { keywords?: string[], location?: string|null, useLlm?: boolean }
- * Senza `keywords` usa i criteri salvati. Se `keywords`/`location` sono passati,
- * vengono anche salvati nei criteri dello studio.
+ * Body (tutti opzionali): { keywords?: string[], location?: string|null,
+ *   instructions?: string|null, useLlm?: boolean }
+ * Senza `keywords` usa i criteri salvati. Se `keywords`/`location`/`instructions`
+ * sono passati, vengono anche salvati nei criteri dello studio.
  *
  * Esegue la ricerca su Subito.it, filtra acquirenti/venditori e salva le lead
  * nuove (dedup per source_url). Non lancia su blocco anti-bot: ritorna
@@ -46,8 +48,12 @@ export const Route = createFileRoute("/api/studio/leads/search")({
               : b.location === null
                 ? null
                 : saved.location;
-          if (Array.isArray(b.keywords) || "location" in b) {
-            await saveLeadGenSettings(account.id, { keywords: keywordsInput, location });
+          // Le istruzioni si salvano insieme ai criteri; se il body non le porta
+          // restano quelle già salvate.
+          const instructions =
+            "instructions" in b ? normalizeLeadInstructions(b.instructions) : saved.instructions;
+          if (Array.isArray(b.keywords) || "location" in b || "instructions" in b) {
+            await saveLeadGenSettings(account.id, { keywords: keywordsInput, location, instructions });
           }
           const keywords = keywordsInput
             .map((k) => k.trim())
@@ -60,6 +66,7 @@ export const Route = createFileRoute("/api/studio/leads/search")({
           const outcome = await searchSubitoLeads(keywords, {
             location,
             useLlm: b.useLlm === true,
+            instructions,
           });
 
           const created: Record<string, unknown>[] = [];
@@ -116,6 +123,10 @@ export const Route = createFileRoute("/api/studio/leads/search")({
             webFetched: outcome.webFetched,
             webKept: outcome.webKept,
             webError: outcome.webError,
+            // "Istruzioni per la ricerca": applicate e quanti risultati scartati.
+            instructionsApplied: outcome.instructionsApplied,
+            instructionsDropped: outcome.instructionsDropped,
+            instructionsDropReasons: outcome.instructionsDropReasons,
             searchUrls: keywords
               .slice(0, SUBITO_MAX_KEYWORDS)
               .map((k) => ({ keyword: k, url: subitoSearchUrl(k) })),

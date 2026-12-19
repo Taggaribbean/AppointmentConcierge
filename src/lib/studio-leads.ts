@@ -32,6 +32,23 @@ export const DEFAULT_LEAD_KEYWORDS = [
 export interface LeadGenSettings {
   keywords: string[];
   location: string | null;
+  /**
+   * "Istruzioni per la ricerca": testo libero del titolare su come scegliere le
+   * lead (es. "cerco persone che vogliono comprare un corso, non scuole che
+   * vendono corsi"). Guida la query web e il filtro anti-venditore.
+   */
+  instructions: string | null;
+}
+
+/** Lunghezza massima delle istruzioni salvate (caratteri). */
+export const LEAD_INSTRUCTIONS_MAX = 600;
+
+/** Testo libero → stringa pulita (spazi collassati, max N caratteri) o null. */
+export function normalizeLeadInstructions(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const t = raw.replace(/\s+/g, " ").trim();
+  if (!t) return null;
+  return t.slice(0, LEAD_INSTRUCTIONS_MAX).trim();
 }
 
 /** Normalizza i criteri letti dal DB (jsonb) o dal client: mai lanciare. */
@@ -63,6 +80,7 @@ export function normalizeLeadGenSettings(raw: unknown): LeadGenSettings {
   return {
     keywords: keywords.length ? keywords : [...DEFAULT_LEAD_KEYWORDS],
     location: typeof loc === "string" && loc.trim() ? loc.trim() : null,
+    instructions: normalizeLeadInstructions(obj.instructions),
   };
 }
 
@@ -666,6 +684,138 @@ export function relevanceGate(
 }
 
 // ---------------------------------------------------------------------------
+// "Istruzioni per la ricerca" (testo libero del titolare) — funzionano SENZA LLM
+// ---------------------------------------------------------------------------
+
+/**
+ * Parole che dicono che il titolare cerca una DOMANDA (chi vuole comprare) e non
+ * un'offerta: "cerco persone che vogliono comprare un corso, non scuole".
+ */
+const DEMAND_SIDE_TERMS = [
+  "comprare",
+  "compra",
+  "comprarlo",
+  "comprarla",
+  "acquistare",
+  "acquisto",
+  "acquisti",
+  "cercano",
+  "cercare",
+  "cerco",
+  "cerca",
+  "vogliono",
+  "vuole",
+  "vorrebbero",
+  "vorrei",
+  "clienti",
+  "clientela",
+  "persone che",
+  "persone",
+  "privati",
+  "interessati",
+  "interessate",
+  "desiderano",
+  "hanno bisogno",
+  "studenti",
+  "studentesse",
+  "allieve",
+  "allievi",
+  "chi cerca",
+  "chi vuole",
+];
+
+/** Formulazioni che dicono chiaramente "non chi vende". */
+const DEMAND_NEGATION_RE =
+  /\bnon\s+(scuol|academy|accademi|chi vende|venditor|insegnant|agenzi|distributor|rivenditor)/;
+
+/** Segnali di chi VENDE corsi (cataloghi, scuole, academy, pagine prezzo). */
+const SUPPLY_SIDE_TERMS = [
+  "iscriviti",
+  "iscrizione",
+  "iscrizioni",
+  "iscriviti ora",
+  "prenota",
+  "catalogo corsi",
+  "catalogo",
+  "academy",
+  "accademia",
+  "nostri corsi",
+  "i nostri corsi",
+  "diventa",
+  "sconto",
+  "sconti",
+  "offerte",
+  "offerta",
+  "prezzo",
+  "prezzi",
+  "listino",
+  "quota",
+  "posti disponibili",
+  "posti limitati",
+  "corso con attestato",
+  "videocorso",
+  "certificazione",
+  "€",
+];
+
+/** Segnali di vendita nell'URL (pagine corso/catalogo/iscrizione di una scuola). */
+const SUPPLY_SIDE_URL_HINTS = [
+  "/cors",
+  "catalogo",
+  "academy",
+  "accademia",
+  "scuola",
+  "iscri",
+  "/shop",
+  "/prodott",
+  "store",
+];
+
+export interface InstructionState {
+  /** Istruzioni presenti (non vuote). */
+  active: boolean;
+  /** Le istruzioni descrivono una DOMANDA → si scartano i venditori. */
+  demandSide: boolean;
+  /** Parole che hanno fatto scattare il lato domanda. */
+  terms: string[];
+}
+
+/** Legge le istruzioni del titolare e decide se il filtro anti-venditore vale. */
+export function instructionState(instructions: string | null | undefined): InstructionState {
+  const clean = normalizeLeadInstructions(instructions);
+  if (!clean) return { active: false, demandSide: false, terms: [] };
+  const n = norm(clean);
+  const terms = findTerms(n, DEMAND_SIDE_TERMS);
+  const demandSide = terms.length > 0 || DEMAND_NEGATION_RE.test(n);
+  return { active: true, demandSide, terms };
+}
+
+/**
+ * Filtro guidato dalle istruzioni: quando il titolare chiede compratori, scarta
+ * i risultati che sono chiaramente OFFERTA (catalogo corsi, academy, scuola,
+ * pagina prezzi/iscrizione). Una richiesta esplicita nel titolo ("cerco…",
+ * "vorrei…") resta sempre. Funziona senza LLM.
+ */
+export function instructionGate(
+  item: { title: string; description?: string | null; url?: string | null },
+  state: InstructionState,
+): Classification {
+  if (!state.demandSide) return { keep: true, reason: "istruzioni non restrittive" };
+  const title = norm(item.title);
+  const body = norm((item.description ?? "").slice(0, 1200));
+  const text = `${title} ${body}`;
+  const urlLower = (item.url ?? "").toLowerCase();
+
+  const reqTitle = findTerms(title, [...REQUEST_TERMS, "voglio", "vogliono", "cercano", "qualcuno"]);
+  if (reqTitle.length) return { keep: true, reason: "richiesta nel titolo" };
+
+  const supplyText = findTerms(text, SUPPLY_SIDE_TERMS);
+  const supplyUrl = SUPPLY_SIDE_URL_HINTS.filter((h) => urlLower.includes(h));
+  if (!supplyText.length && !supplyUrl.length) return { keep: true, reason: "nessun segnale di vendita" };
+  return { keep: false, reason: `vende corsi (${supplyText[0] ?? supplyUrl[0]})` };
+}
+
+// ---------------------------------------------------------------------------
 // Rifinitura opzionale con LLM (solo se OPENAI_API_KEY/LLM_API_KEY è presente)
 // ---------------------------------------------------------------------------
 
@@ -676,6 +826,7 @@ export function relevanceGate(
  */
 export async function refineWithLlm(
   candidates: RawSubitoAd[],
+  instructions?: string | null,
 ): Promise<boolean[] | null> {
   const key = process.env.LLM_API_KEY || process.env.OPENAI_API_KEY;
   if (!key || !candidates.length || candidates.length > 30) return null;
@@ -688,6 +839,7 @@ export async function refineWithLlm(
     testo: (c.description ?? "").slice(0, 400),
     categoria: c.category,
   }));
+  const ownerCriteria = normalizeLeadInstructions(instructions);
   try {
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
@@ -703,7 +855,10 @@ export async function refineWithLlm(
               "Sei un classificatore di annunci. Per ogni annuncio decidi se è la RICHIESTA di un " +
               "privato che CERCA un corso/servizio di formazione (buyer) oppure un'OFFERTA di chi " +
               "vende corsi, kit o servizi (seller). Rispondi SOLO con JSON: " +
-              '{"keep":[indici degli annunci buyer]}.',
+              '{"keep":[indici degli annunci buyer]}.' +
+              (ownerCriteria
+                ? `\nCriteri del titolare per scegliere le lead (seguili come regola): "${ownerCriteria}"`
+                : ""),
           },
           { role: "user", content: JSON.stringify(payload) },
         ],
@@ -734,10 +889,26 @@ export const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
 export const TAVILY_TIMEOUT_MS = 8000;
 export const TAVILY_MAX_RESULTS = 10;
 
-/** Query = keyword + località (se impostata dal titolare). */
-export function tavilyQuery(keyword: string, location?: string | null): string {
+/** Lunghezza massima della query web (keyword + zona + istruzioni). */
+export const TAVILY_QUERY_MAX = 200;
+
+/**
+ * Query = keyword + località (se impostata dal titolare) + istruzioni per la
+ * ricerca (se scritte). Le istruzioni orientano la ricerca web verso ciò che il
+ * titolare vuole trovare; il totale resta entro ~200 caratteri.
+ */
+export function tavilyQuery(
+  keyword: string,
+  location?: string | null,
+  instructions?: string | null,
+): string {
   const loc = (location ?? "").trim();
-  return loc ? `${keyword} ${loc}` : keyword;
+  const base = loc ? `${keyword} ${loc}` : keyword;
+  const instr = normalizeLeadInstructions(instructions);
+  if (!instr) return base.slice(0, TAVILY_QUERY_MAX).trim();
+  const room = TAVILY_QUERY_MAX - base.length - 1;
+  if (room < 20) return base.slice(0, TAVILY_QUERY_MAX).trim();
+  return `${base} ${instr.slice(0, room)}`.trim();
 }
 
 export interface RawTavilyResult {
@@ -770,6 +941,7 @@ export function parseTavilyResponse(data: unknown): RawTavilyResult[] {
 async function fetchTavilyKeyword(
   keyword: string,
   location: string | null,
+  instructions: string | null = null,
 ): Promise<{ results: RawTavilyResult[]; error?: string }> {
   const key = process.env.TAVILY_API_KEY;
   if (!key) return { results: [], error: "TAVILY_API_KEY non impostata" };
@@ -778,7 +950,7 @@ async function fetchTavilyKeyword(
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        query: tavilyQuery(keyword, location),
+        query: tavilyQuery(keyword, location, instructions),
         max_results: TAVILY_MAX_RESULTS,
         search_depth: "basic",
       }),
@@ -809,6 +981,12 @@ export interface TavilyOutcome {
   fetched: number;
   /** Risultati web tenuti dopo il gate di pertinenza e il dedup per URL. */
   kept: number;
+  /** true se le istruzioni del titolare sono state usate (query e filtro). */
+  instructionsApplied: boolean;
+  /** Risultati web scartati dal filtro guidato dalle istruzioni. */
+  instructionsDropped: number;
+  /** Motivi degli scarti delle istruzioni (motivo → numero). */
+  instructionsDropReasons: Record<string, number>;
   leads: DiscoveredLead[];
   perKeyword: TavilyKeywordOutcome[];
   error?: string;
@@ -817,23 +995,38 @@ export interface TavilyOutcome {
 /**
  * Interroga Tavily per ogni keyword (in parallelo, così la ricerca non si
  * allunga) e mappa i risultati in lead: titolo, url, estratto, località.
- * Tiene i filtri di pertinenza esistenti (relevanceGate) e deduplica per URL.
+ * Tiene i filtri di pertinenza esistenti (relevanceGate), applica il filtro
+ * delle "Istruzioni per la ricerca" (instructionGate) e deduplica per URL.
  * Non lancia mai: se Tavily fallisce o manca la chiave ritorna zero lead, e la
  * ricerca Subito.it resta quella di prima.
  */
 export async function searchTavilyLeads(
   keywords: string[],
-  opts: { location?: string | null } = {},
+  opts: { location?: string | null; instructions?: string | null } = {},
 ): Promise<TavilyOutcome> {
   const planned = keywords.slice(0, SUBITO_MAX_KEYWORDS);
   const location = opts.location ?? null;
-  if (!planned.length) {
-    return { used: false, fetched: 0, kept: 0, leads: [], perKeyword: [] };
-  }
-  const settled = await Promise.all(planned.map((k) => fetchTavilyKeyword(k, location)));
+  const instructions = normalizeLeadInstructions(opts.instructions);
+  const instrState = instructionState(instructions);
+  const emptyOutcome = {
+    used: false,
+    fetched: 0,
+    kept: 0,
+    instructionsApplied: instrState.active,
+    instructionsDropped: 0,
+    instructionsDropReasons: {} as Record<string, number>,
+    leads: [] as DiscoveredLead[],
+    perKeyword: [] as TavilyKeywordOutcome[],
+  };
+  if (!planned.length) return emptyOutcome;
+  const settled = await Promise.all(
+    planned.map((k) => fetchTavilyKeyword(k, location, instructions)),
+  );
   const seen = new Set<string>();
   const leads: DiscoveredLead[] = [];
   const perKeyword: TavilyKeywordOutcome[] = [];
+  const dropReasons: Record<string, number> = {};
+  let droppedByInstructions = 0;
   let fetched = 0;
   let used = false;
   let firstError: string | undefined;
@@ -842,7 +1035,7 @@ export async function searchTavilyLeads(
     const r = settled[i];
     const outcome: TavilyKeywordOutcome = {
       keyword,
-      query: tavilyQuery(keyword, location),
+      query: tavilyQuery(keyword, location, instructions),
       results: r.results.length,
       kept: 0,
     };
@@ -857,6 +1050,15 @@ export async function searchTavilyLeads(
       if (seen.has(item.url)) continue;
       const rel = relevanceGate({ title: item.title, description: item.content }, keyword);
       if (!rel.keep) continue;
+      const ig = instructionGate({ title: item.title, description: item.content, url: item.url }, instrState);
+      if (!ig.keep) {
+        droppedByInstructions += 1;
+        dropReasons[ig.reason] = (dropReasons[ig.reason] ?? 0) + 1;
+        if (process.env.STUDIO_LEADS_DEBUG === "1") {
+          console.log("lead instructions drop (web):", item.url, "|", ig.reason, "|", item.title.slice(0, 60));
+        }
+        continue;
+      }
       seen.add(item.url);
       leads.push({
         source: "tavily",
@@ -877,6 +1079,9 @@ export async function searchTavilyLeads(
     used,
     fetched,
     kept: leads.length,
+    instructionsApplied: instrState.active,
+    instructionsDropped: droppedByInstructions,
+    instructionsDropReasons: dropReasons,
     leads,
     perKeyword,
     ...(used ? {} : { error: firstError }),
@@ -931,6 +1136,12 @@ export interface SearchOutcome {
   webKept: number;
   /** Motivo se la ricerca web non ha dato risultati (chiave mancante, errore). */
   webError: string | null;
+  /** "Istruzioni per la ricerca" del titolare applicate alla ricerca. */
+  instructionsApplied: boolean;
+  /** Risultati scartati perché vendono corsi (filtro delle istruzioni). */
+  instructionsDropped: number;
+  /** Motivi degli scarti (motivo → numero), per verifica. */
+  instructionsDropReasons: Record<string, number>;
 }
 
 const BLOCK_MARKERS = ["access denied", "captcha", "are you a robot", "cf-challenge"];
@@ -958,7 +1169,7 @@ export const SUBITO_MAX_KEYWORDS = 5;
  */
 export async function searchSubitoLeads(
   keywords: string[],
-  opts: { location?: string | null; useLlm?: boolean } = {},
+  opts: { location?: string | null; useLlm?: boolean; instructions?: string | null } = {},
 ): Promise<SearchOutcome> {
   const perKeyword: KeywordOutcome[] = [];
   const seen = new Set<string>();
@@ -968,13 +1179,22 @@ export async function searchSubitoLeads(
   let blockedReason: string | null = null;
   const locFilter = opts.location ? norm(opts.location) : null;
 
+  // "Istruzioni per la ricerca": filtro anti-venditore (funziona senza LLM).
+  const instructions = normalizeLeadInstructions(opts.instructions);
+  const instrState = instructionState(instructions);
+  const dropReasons: Record<string, number> = {};
+  let droppedByInstructions = 0;
+
   const planned = keywords.slice(0, SUBITO_MAX_KEYWORDS);
   const startedAt = Date.now();
   let partial = planned.length < keywords.length;
 
   // La ricerca web (Tavily) parte in parallelo al giro Subito.it: non allunga
   // la parete. Se fallisce o manca TAVILY_API_KEY ritorna zero lead.
-  const webPromise = searchTavilyLeads(planned, { location: opts.location ?? null });
+  const webPromise = searchTavilyLeads(planned, {
+    location: opts.location ?? null,
+    instructions,
+  });
 
   for (const keyword of planned) {
     // Il timeout di questa keyword non può sforare il budget complessivo.
@@ -1025,6 +1245,15 @@ export async function searchSubitoLeads(
           console.log("lead keep:", ad.url, "|", cls.reason, "|", ad.title.slice(0, 60));
         }
         if (!cls.keep) continue;
+        const ig = instructionGate({ title: ad.title, description: ad.description, url: ad.url }, instrState);
+        if (!ig.keep) {
+          droppedByInstructions += 1;
+          dropReasons[ig.reason] = (dropReasons[ig.reason] ?? 0) + 1;
+          if (process.env.STUDIO_LEADS_DEBUG === "1") {
+            console.log("lead instructions drop (subito):", ad.url, "|", ig.reason, "|", ad.title.slice(0, 60));
+          }
+          continue;
+        }
         seen.add(ad.url);
         candidates.push({
           source: "subito",
@@ -1044,10 +1273,22 @@ export async function searchSubitoLeads(
   // Risultati web: stessa lista di lead, dedup per URL contro Subito.
   const web = await webPromise;
   fetched += web.fetched;
+  droppedByInstructions += web.instructionsDropped;
+  for (const [reason, n] of Object.entries(web.instructionsDropReasons)) {
+    dropReasons[reason] = (dropReasons[reason] ?? 0) + n;
+  }
   for (const l of web.leads) {
     if (seen.has(l.source_url)) continue;
     seen.add(l.source_url);
     candidates.push(l);
+  }
+
+  if (instrState.active) {
+    // Riga di log per verificare l'effetto delle istruzioni nei log del server.
+    console.log(
+      `lead instructions: filtro=${instrState.demandSide ? "attivo" : "solo query"} scartati=${droppedByInstructions}` +
+        (Object.keys(dropReasons).length ? ` motivi=${JSON.stringify(dropReasons)}` : ""),
+    );
   }
 
   let leads = candidates;
@@ -1065,6 +1306,7 @@ export async function searchSubitoLeads(
         category: null,
         date: null,
       })),
+      instructions,
     );
     if (verdicts) {
       llmUsed = true;
@@ -1088,5 +1330,8 @@ export async function searchSubitoLeads(
     webFetched: web.fetched,
     webKept: web.kept,
     webError: web.used ? null : (web.error ?? null),
+    instructionsApplied: instrState.active,
+    instructionsDropped: droppedByInstructions,
+    instructionsDropReasons: dropReasons,
   };
 }
