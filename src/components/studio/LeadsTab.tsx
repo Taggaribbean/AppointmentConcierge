@@ -4,7 +4,17 @@
 // rivede, la modifica e la invia a mano (WhatsApp). Nessun invio automatico.
 import { useEffect, useState } from "react";
 import { api, formatDate } from "./api";
-import { Btn, ErrorNote, Field, inputCls, SuccessNote } from "./ui";
+import { Btn, ErrorNote, Field, inputCls, Modal, SuccessNote } from "./ui";
+
+interface LeadCall {
+  id: string;
+  vapi_call_id: string | null;
+  status: string;
+  duration_seconds: number | null;
+  summary: string | null;
+  ended_reason: string | null;
+  created_at: string;
+}
 
 interface StudioLead {
   id: string;
@@ -19,8 +29,29 @@ interface StudioLead {
   matched_keyword: string | null;
   ai_message: string | null;
   ai_message_at: string | null;
+  last_call_summary?: string | null;
+  last_call?: LeadCall | null;
   created_at: string;
   updated_at: string;
+}
+
+const CALL_STATUS_LABELS: Record<string, string> = {
+  queued: "In coda",
+  ringing: "Sta squillando",
+  "in-progress": "In corso",
+  forwarding: "Inoltro",
+  ended: "Conclusa",
+};
+
+function callStatusLabel(status: string): string {
+  return CALL_STATUS_LABELS[status] ?? status;
+}
+
+function formatCallDuration(seconds: number | null | undefined): string {
+  if (seconds == null) return "—";
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return m ? `${m} min ${s} s` : `${s} s`;
 }
 
 interface LeadMessageResponse {
@@ -148,6 +179,11 @@ export function LeadsTab() {
   const [copied, setCopied] = useState<Record<string, boolean>>({});
   const [draftSaved, setDraftSaved] = useState<Record<string, boolean>>({});
   const [draftService, setDraftService] = useState<Record<string, string>>({});
+
+  // Chiamate con assistente vocale (Vapi): modale di conferma + esito.
+  const [callLead, setCallLead] = useState<StudioLead | null>(null);
+  const [calling, setCalling] = useState(false);
+  const [callResult, setCallResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const loadLeads = () => {
     api<{ leads: StudioLead[] }>("/api/studio/leads")
@@ -402,6 +438,32 @@ export function LeadsTab() {
     }
     setCopied((p) => ({ ...p, [lead.id]: true }));
     setTimeout(() => setCopied((p) => ({ ...p, [lead.id]: false })), 2000);
+  };
+
+  // --- Chiamata con assistente vocale (Vapi) -------------------------------
+  const openCall = (lead: StudioLead) => {
+    setCallResult(null);
+    setCallLead(lead);
+  };
+  const startCall = async () => {
+    if (!callLead) return;
+    setCalling(true);
+    setCallResult(null);
+    try {
+      await api<{ ok: boolean }>("/api/studio/vapi/call", {
+        method: "POST",
+        body: { leadId: callLead.id },
+      });
+      setCallResult({
+        ok: true,
+        message: "Chiamata avviata: l'assistente vocale AI sta chiamando il numero del lead.",
+      });
+      loadLeads();
+    } catch (e) {
+      setCallResult({ ok: false, message: (e as Error).message });
+    } finally {
+      setCalling(false);
+    }
   };
 
   const shown = statusFilter ? leads.filter((l) => l.status === statusFilter) : leads;
@@ -737,6 +799,46 @@ export function LeadsTab() {
                       </p>
                     </div>
                   )}
+                  {/* --- Chiamata con assistente vocale (Vapi) --- */}
+                  <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                    {wa ? (
+                      <>
+                        <button
+                          onClick={() => openCall(lead)}
+                          className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800"
+                        >
+                          📞 Chiama con AI
+                        </button>
+                        <span className="text-xs text-slate-500">
+                          L&apos;assistente vocale chiama il numero del lead e si dichiara AI.
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-xs text-slate-500">
+                        Nessun numero: la chiamata AI non è disponibile.
+                      </span>
+                    )}
+                  </div>
+                  {(lead.last_call || lead.last_call_summary) && (
+                    <div className="mt-2 rounded-xl border border-slate-200 bg-white p-3">
+                      <p className="text-xs font-bold tracking-wide text-slate-500 uppercase">
+                        Ultima chiamata AI
+                      </p>
+                      {lead.last_call && (
+                        <p className="mt-1 text-sm text-slate-700">
+                          <span className="font-semibold">{callStatusLabel(lead.last_call.status)}</span>
+                          {" · "}durata {formatCallDuration(lead.last_call.duration_seconds)}
+                          {" · "}
+                          {formatDate(lead.last_call.created_at)}
+                        </p>
+                      )}
+                      {(lead.last_call?.summary || lead.last_call_summary) && (
+                        <p className="mt-1 text-sm whitespace-pre-line text-slate-600">
+                          {lead.last_call?.summary ?? lead.last_call_summary}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
                 </article>
               );
@@ -744,6 +846,44 @@ export function LeadsTab() {
           </div>
         )}
       </div>
+
+      {/* --- Modale di conferma chiamata AI --- */}
+      {callLead && (
+        <Modal
+          title="Chiama con AI"
+          onClose={() => {
+            if (!calling) setCallLead(null);
+          }}
+        >
+          <p className="text-sm font-semibold text-slate-900">{callLead.title}</p>
+          <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            L&apos;assistente si dichiara AI. Chiama solo lead che hanno lasciato il loro numero.
+          </p>
+          <p className="mt-3 text-sm text-slate-600">
+            Numero da chiamare:{" "}
+            <span className="font-semibold text-slate-900">{waNumber(callLead.contact_info) ?? "—"}</span>
+          </p>
+          {callResult && (
+            <p
+              className={`mt-3 rounded-lg px-3 py-2 text-sm ${
+                callResult.ok ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
+              }`}
+            >
+              {callResult.message}
+            </p>
+          )}
+          <div className="mt-5 flex justify-end gap-2">
+            <Btn kind="subtle" onClick={() => setCallLead(null)} disabled={calling}>
+              Chiudi
+            </Btn>
+            {(!callResult || !callResult.ok) && (
+              <Btn onClick={startCall} disabled={calling}>
+                {calling ? "Chiamata in corso…" : "Avvia chiamata"}
+              </Btn>
+            )}
+          </div>
+        </Modal>
+      )}
     </section>
   );
 }

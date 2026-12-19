@@ -21,6 +21,14 @@ export const Route = createFileRoute("/api/studio/leads")({
           const rows = await sql`
             SELECT id, source, source_url, title, description, location, price,
                    contact_info, status, matched_keyword, ai_message, ai_message_at,
+                   last_call_summary,
+                   (SELECT json_build_object(
+                      'id', c.id, 'vapi_call_id', c.vapi_call_id, 'status', c.status,
+                      'duration_seconds', c.duration_seconds, 'summary', c.summary,
+                      'ended_reason', c.ended_reason, 'created_at', c.created_at)
+                    FROM studio_calls c
+                    WHERE c.lead_id = studio_leads.id AND c.studio_account_id = ${account.id}
+                    ORDER BY c.created_at DESC LIMIT 1) AS last_call,
                    created_at, updated_at
             FROM studio_leads
             WHERE studio_account_id = ${account.id}
