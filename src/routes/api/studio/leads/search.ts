@@ -123,6 +123,10 @@ export const Route = createFileRoute("/api/studio/leads/search")({
             webFetched: outcome.webFetched,
             webKept: outcome.webKept,
             webError: outcome.webError,
+            // Espansione delle query (frase + termini) e risposta diretta.
+            webQueries: outcome.webQueries,
+            webQueriesCapped: outcome.webQueriesCapped,
+            webAnswers: outcome.webAnswers,
             // "Istruzioni per la ricerca": applicate e quanti risultati scartati.
             instructionsApplied: outcome.instructionsApplied,
             instructionsDropped: outcome.instructionsDropped,
