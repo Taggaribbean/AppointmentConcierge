@@ -111,6 +111,11 @@ export const Route = createFileRoute("/api/studio/leads/search")({
             partial: outcome.partial,
             keywordsSearched: outcome.keywordsSearched,
             elapsedMs: outcome.elapsedMs,
+            // Ricerca web (Tavily) accanto a Subito.it.
+            webUsed: outcome.webUsed,
+            webFetched: outcome.webFetched,
+            webKept: outcome.webKept,
+            webError: outcome.webError,
             searchUrls: keywords
               .slice(0, SUBITO_MAX_KEYWORDS)
               .map((k) => ({ keyword: k, url: subitoSearchUrl(k) })),

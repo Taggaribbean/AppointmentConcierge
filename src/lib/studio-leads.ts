@@ -17,7 +17,7 @@ import { studioAuth } from "~/lib/studio-auth";
 export const LEAD_STATUSES = ["new", "to_contact", "contacted", "archived"] as const;
 export type LeadStatus = (typeof LEAD_STATUSES)[number];
 
-export const LEAD_SOURCES = ["subito", "facebook", "manual"] as const;
+export const LEAD_SOURCES = ["subito", "tavily", "facebook", "manual"] as const;
 export type LeadSource = (typeof LEAD_SOURCES)[number];
 
 /** Keywords di partenza: chi cerca un corso del settore beauty è una lead. */
@@ -595,13 +595,42 @@ export function classifySubitoAd(
     return { keep: false, reason: jobAd ? "annuncio di lavoro" : "contesto di lavoro" };
   }
 
-  // Gate di pertinenza (il bug dell'owner). Il segnale di SETTORE deve stare nel
-  // titolo — è lì che una richiesta dice di cosa parla ("cerco corso extension
-  // ciglia") — oppure nel corpo, ma solo se il titolo annuncia già un corso
-  // oppure il corpo ha un contesto beauty esplicito. Così non passano più:
-  //  - "cerco corso di inglese/nuoto/patente" (solo termine di formazione);
-  //  - gli annunci di usato con "condizioni estetiche" (auto, bici, moto);
-  //  - i falsi positivi da omonimia (es. l'autore "Trucco" in un libro di diritto).
+  const rel = relevanceGate(ad, matchedKeyword);
+  if (!rel.keep) return rel;
+
+  if (reqTitle.length && !selTitle.length) return { keep: true, reason: "richiesta nel titolo" };
+  if (selTitle.length && !reqTitle.length) return { keep: false, reason: "offerta nel titolo" };
+  if (reqTitle.length && selTitle.length) return { keep: true, reason: "richiesta nel titolo (prevalente)" };
+  if (reqBody.length && !selBody.length) return { keep: true, reason: "richiesta nel testo" };
+  if (selBody.length && !reqBody.length) return { keep: false, reason: "offerta nel testo" };
+  if (reqBody.length && selBody.length) {
+    return reqBody.length >= selBody.length
+      ? { keep: true, reason: "richiesta prevalente nel testo" }
+      : { keep: false, reason: "offerta prevalente nel testo" };
+  }
+  return { keep: false, reason: "non è una richiesta" };
+}
+
+/**
+ * Gate di PERTINENZA (settore dello studio), condiviso da Subito.it e dalla
+ * ricerca web Tavily. Non guarda se è una richiesta o un'offerta: dice solo se
+ * il testo tocca il dominio beauty o un termine distintivo della keyword.
+ *
+ * Il segnale di SETTORE deve stare nel titolo — è lì che una richiesta dice di
+ * cosa parla ("cerco corso extension ciglia") — oppure nel corpo, ma solo se il
+ * titolo annuncia già un corso oppure il corpo ha un contesto beauty esplicito.
+ * Così non passano più:
+ *  - "cerco corso di inglese/nuoto/patente" (solo termine di formazione);
+ *  - gli annunci di usato con "condizioni estetiche" (auto, bici, moto);
+ *  - i falsi positivi da omonimia (es. l'autore "Trucco" in un libro di diritto).
+ */
+export function relevanceGate(
+  ad: { title: string; description?: string | null },
+  matchedKeyword?: string | null,
+): Classification {
+  const title = norm(ad.title);
+  const body = norm((ad.description ?? "").slice(0, 1200));
+  const text = `${title} ${body}`;
   const kwTerms = matchedKeyword ? keywordDomainTerms(matchedKeyword) : [];
   const titleBeauty = findTerms(title, BEAUTY_DOMAIN_TERMS);
   const titleKw = findTerms(title, kwTerms);
@@ -633,18 +662,7 @@ export function classifySubitoAd(
     }
     return { keep: false, reason: "fuori tema" };
   }
-
-  if (reqTitle.length && !selTitle.length) return { keep: true, reason: "richiesta nel titolo" };
-  if (selTitle.length && !reqTitle.length) return { keep: false, reason: "offerta nel titolo" };
-  if (reqTitle.length && selTitle.length) return { keep: true, reason: "richiesta nel titolo (prevalente)" };
-  if (reqBody.length && !selBody.length) return { keep: true, reason: "richiesta nel testo" };
-  if (selBody.length && !reqBody.length) return { keep: false, reason: "offerta nel testo" };
-  if (reqBody.length && selBody.length) {
-    return reqBody.length >= selBody.length
-      ? { keep: true, reason: "richiesta prevalente nel testo" }
-      : { keep: false, reason: "offerta prevalente nel testo" };
-  }
-  return { keep: false, reason: "non è una richiesta" };
+  return { keep: true, reason: "in tema" };
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +726,164 @@ export async function refineWithLlm(
 }
 
 // ---------------------------------------------------------------------------
+// Ricerca web (Tavily) — seconda fonte accanto a Subito.it
+// ---------------------------------------------------------------------------
+
+export const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
+/** Timeout per la singola query web. Le keyword girano in parallelo. */
+export const TAVILY_TIMEOUT_MS = 8000;
+export const TAVILY_MAX_RESULTS = 10;
+
+/** Query = keyword + località (se impostata dal titolare). */
+export function tavilyQuery(keyword: string, location?: string | null): string {
+  const loc = (location ?? "").trim();
+  return loc ? `${keyword} ${loc}` : keyword;
+}
+
+export interface RawTavilyResult {
+  title: string;
+  url: string;
+  content: string | null;
+}
+
+/** Legge il payload di /search: [{ title, url, content }] → risultati puliti. */
+export function parseTavilyResponse(data: unknown): RawTavilyResult[] {
+  const results = (data as { results?: unknown } | null)?.results;
+  if (!Array.isArray(results)) return [];
+  const out: RawTavilyResult[] = [];
+  for (const r of results) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    const title = str(o.title);
+    const url = str(o.url);
+    if (!title || !url) continue;
+    const content = str(o.content);
+    out.push({
+      title: cleanAdText(title).slice(0, 300),
+      url,
+      content: content ? cleanAdText(content).slice(0, 2000) : null,
+    });
+  }
+  return out;
+}
+
+async function fetchTavilyKeyword(
+  keyword: string,
+  location: string | null,
+): Promise<{ results: RawTavilyResult[]; error?: string }> {
+  const key = process.env.TAVILY_API_KEY;
+  if (!key) return { results: [], error: "TAVILY_API_KEY non impostata" };
+  try {
+    const res = await fetch(TAVILY_SEARCH_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        query: tavilyQuery(keyword, location),
+        max_results: TAVILY_MAX_RESULTS,
+        search_depth: "basic",
+      }),
+      signal: AbortSignal.timeout(TAVILY_TIMEOUT_MS),
+    });
+    if (!res.ok) return { results: [], error: `HTTP ${res.status}` };
+    return { results: parseTavilyResponse(await res.json()) };
+  } catch (e) {
+    return {
+      results: [],
+      error: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "errore di rete",
+    };
+  }
+}
+
+export interface TavilyKeywordOutcome {
+  keyword: string;
+  query: string;
+  results: number;
+  kept: number;
+  error?: string;
+}
+
+export interface TavilyOutcome {
+  /** true se almeno una query ha ricevuto risposta dall'API. */
+  used: boolean;
+  /** Risultati web letti (tutte le keyword). */
+  fetched: number;
+  /** Risultati web tenuti dopo il gate di pertinenza e il dedup per URL. */
+  kept: number;
+  leads: DiscoveredLead[];
+  perKeyword: TavilyKeywordOutcome[];
+  error?: string;
+}
+
+/**
+ * Interroga Tavily per ogni keyword (in parallelo, così la ricerca non si
+ * allunga) e mappa i risultati in lead: titolo, url, estratto, località.
+ * Tiene i filtri di pertinenza esistenti (relevanceGate) e deduplica per URL.
+ * Non lancia mai: se Tavily fallisce o manca la chiave ritorna zero lead, e la
+ * ricerca Subito.it resta quella di prima.
+ */
+export async function searchTavilyLeads(
+  keywords: string[],
+  opts: { location?: string | null } = {},
+): Promise<TavilyOutcome> {
+  const planned = keywords.slice(0, SUBITO_MAX_KEYWORDS);
+  const location = opts.location ?? null;
+  if (!planned.length) {
+    return { used: false, fetched: 0, kept: 0, leads: [], perKeyword: [] };
+  }
+  const settled = await Promise.all(planned.map((k) => fetchTavilyKeyword(k, location)));
+  const seen = new Set<string>();
+  const leads: DiscoveredLead[] = [];
+  const perKeyword: TavilyKeywordOutcome[] = [];
+  let fetched = 0;
+  let used = false;
+  let firstError: string | undefined;
+
+  planned.forEach((keyword, i) => {
+    const r = settled[i];
+    const outcome: TavilyKeywordOutcome = {
+      keyword,
+      query: tavilyQuery(keyword, location),
+      results: r.results.length,
+      kept: 0,
+    };
+    if (r.error) {
+      outcome.error = r.error;
+      firstError = firstError ?? r.error;
+    } else {
+      used = true;
+    }
+    for (const item of r.results) {
+      fetched += 1;
+      if (seen.has(item.url)) continue;
+      const rel = relevanceGate({ title: item.title, description: item.content }, keyword);
+      if (!rel.keep) continue;
+      seen.add(item.url);
+      leads.push({
+        source: "tavily",
+        source_url: item.url,
+        title: item.title,
+        description: item.content,
+        // Tavily non restituisce la località: è quella usata nella query.
+        location,
+        price: null,
+        matched_keyword: keyword,
+      });
+      outcome.kept += 1;
+    }
+    perKeyword.push(outcome);
+  });
+
+  return {
+    used,
+    fetched,
+    kept: leads.length,
+    leads,
+    perKeyword,
+    ...(used ? {} : { error: firstError }),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Ricerca orchestrata
 // ---------------------------------------------------------------------------
 
@@ -748,6 +924,13 @@ export interface SearchOutcome {
   keywordsSearched: number;
   /** Durata parete della ricerca in ms. */
   elapsedMs: number;
+  /** Ricerca web (Tavily): true se almeno una query ha risposto. */
+  webUsed: boolean;
+  /** Risultati web letti / tenuti dopo i filtri di pertinenza. */
+  webFetched: number;
+  webKept: number;
+  /** Motivo se la ricerca web non ha dato risultati (chiave mancante, errore). */
+  webError: string | null;
 }
 
 const BLOCK_MARKERS = ["access denied", "captcha", "are you a robot", "cf-challenge"];
@@ -788,6 +971,10 @@ export async function searchSubitoLeads(
   const planned = keywords.slice(0, SUBITO_MAX_KEYWORDS);
   const startedAt = Date.now();
   let partial = planned.length < keywords.length;
+
+  // La ricerca web (Tavily) parte in parallelo al giro Subito.it: non allunga
+  // la parete. Se fallisce o manca TAVILY_API_KEY ritorna zero lead.
+  const webPromise = searchTavilyLeads(planned, { location: opts.location ?? null });
 
   for (const keyword of planned) {
     // Il timeout di questa keyword non può sforare il budget complessivo.
@@ -854,6 +1041,15 @@ export async function searchSubitoLeads(
     perKeyword.push(outcome);
   }
 
+  // Risultati web: stessa lista di lead, dedup per URL contro Subito.
+  const web = await webPromise;
+  fetched += web.fetched;
+  for (const l of web.leads) {
+    if (seen.has(l.source_url)) continue;
+    seen.add(l.source_url);
+    candidates.push(l);
+  }
+
   let leads = candidates;
   let llmUsed = false;
   // LLM opt-in (default OFF): le euristiche sono la fonte di verità, il modello
@@ -888,5 +1084,9 @@ export async function searchSubitoLeads(
     partial,
     keywordsSearched: perKeyword.length,
     elapsedMs: Date.now() - startedAt,
+    webUsed: web.used,
+    webFetched: web.fetched,
+    webKept: web.kept,
+    webError: web.used ? null : (web.error ?? null),
   };
 }

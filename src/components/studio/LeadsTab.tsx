@@ -1,5 +1,5 @@
-// Studio — tab Lead: criteri di ricerca, ricerca annunci (Subito.it) e import
-// manuale (percorso gruppi Facebook / inserzioni). Fase 1: raccolta e gestione
+// Studio — tab Lead: criteri di ricerca, ricerca annunci (Subito.it + web Tavily)
+// e import manuale (percorso gruppi Facebook / inserzioni). Fase 1: raccolta e gestione
 // delle lead. Fase 2: l'AI prepara la BOZZA del primo contatto, il titolare la
 // rivede, la modifica e la invia a mano (WhatsApp). Nessun invio automatico.
 import { useEffect, useState } from "react";
@@ -8,7 +8,7 @@ import { Btn, ErrorNote, Field, inputCls, SuccessNote } from "./ui";
 
 interface StudioLead {
   id: string;
-  source: "subito" | "facebook" | "manual";
+  source: "subito" | "tavily" | "facebook" | "manual";
   source_url: string | null;
   title: string;
   description: string | null;
@@ -66,6 +66,11 @@ interface SearchResponse {
   partial?: boolean;
   keywordsSearched?: number;
   elapsedMs?: number;
+  /** Ricerca web (Tavily) accanto a Subito.it. */
+  webUsed?: boolean;
+  webFetched?: number;
+  webKept?: number;
+  webError?: string | null;
   perKeyword: { keyword: string; url: string; status: number | null; parsed: number; kept: number; error?: string }[];
 }
 
@@ -78,12 +83,14 @@ const STATUS_LABELS: Record<StudioLead["status"], string> = {
 
 const SOURCE_LABELS: Record<StudioLead["source"], string> = {
   subito: "Subito.it",
+  tavily: "Web",
   facebook: "Facebook",
   manual: "Manuale",
 };
 
 const SOURCE_CLS: Record<StudioLead["source"], string> = {
   subito: "bg-sky-100 text-sky-700",
+  tavily: "bg-violet-100 text-violet-700",
   facebook: "bg-indigo-100 text-indigo-700",
   manual: "bg-slate-200 text-slate-700",
 };
@@ -197,22 +204,29 @@ export function LeadsTab() {
       const partialNote = r.partial
         ? ` Ricerca limitata alle prime ${r.keywordsSearched ?? 5} parole chiave per non far scadere la richiesta: rilancia per completare.`
         : "";
-      if (r.blocked) {
+      const webNote = r.webUsed
+        ? ` (${r.webKept ?? 0} dal web)`
+        : r.webError
+          ? " La ricerca web non è disponibile in questo momento: risultati solo da Subito.it."
+          : "";
+      if (r.blocked && r.created === 0 && r.duplicates === 0 && !r.webUsed) {
         setNotice(
           `Ricerca non disponibile: ${r.blockedReason ?? "fonte bloccata."} Nel frattempo puoi aggiungere la lead a mano con "Aggiungi manuale".`,
         );
       } else if (r.created === 0 && r.duplicates === 0) {
         setNotice(
-          `Ricerca completata: ${r.fetched} annunci letti, ${r.requestsFound} richieste pertinenti, ` +
+          `Ricerca completata: ${r.fetched} risultati letti${webNote}, ${r.requestsFound} pertinenti, ` +
             `nessuna nuova lead (le richieste trovate erano già in elenco). Prova a cambiare le parole chiave.` +
+            (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
         );
       } else {
         setNotice(
-          `Ricerca completata: ${r.fetched} annunci letti, ${r.requestsFound} richieste pertinenti, ` +
+          `Ricerca completata: ${r.fetched} risultati letti${webNote}, ${r.requestsFound} pertinenti, ` +
             `${r.created} nuove lead salvate` +
             (r.duplicates ? `, ${r.duplicates} già presenti` : "") +
             (r.llmUsed ? " — filtro AI attivo." : ".") +
+            (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
         );
       }
