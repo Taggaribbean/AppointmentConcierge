@@ -72,6 +72,10 @@ interface SearchResponse {
   webFetched?: number;
   webKept?: number;
   webError?: string | null;
+  /** Espansione delle query web (frase + termini) e risposta diretta. */
+  webQueries?: number;
+  webQueriesCapped?: boolean;
+  webAnswers?: string[];
   /** "Istruzioni per la ricerca": applicate e risultati scartati (venditori). */
   instructionsApplied?: boolean;
   instructionsDropped?: number;
@@ -122,6 +126,7 @@ export function LeadsTab() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [answers, setAnswers] = useState<string[]>([]);
   const [keywordsText, setKeywordsText] = useState("");
   const [location, setLocation] = useState("");
   const [instructions, setInstructions] = useState("");
@@ -205,6 +210,7 @@ export function LeadsTab() {
     setSearching(true);
     setError("");
     setNotice("");
+    setAnswers([]);
     try {
       const r = await api<SearchResponse>("/api/studio/leads/search", {
         method: "POST",
@@ -226,6 +232,13 @@ export function LeadsTab() {
           : "";
       // Le istruzioni del titolare: diciamo che sono state usate e quanti
       // risultati sono stati scartati perché vendono corsi.
+      // Cosa è stato cercato: la query espansa (frase + termini) o la domanda.
+      const queriesNote = r.webQueries
+        ? r.webAnswers?.length
+          ? ` Ricerca diretta della risposta (${r.webQueries} ricerche).`
+          : ` Ricerche: ${r.webQueries} (frase + termini)${r.webQueriesCapped ? " — limite raggiunto" : ""}.`
+        : "";
+      setAnswers(r.webAnswers ?? []);
       const instructionsNote = r.instructionsApplied
         ? r.instructionsDropped
           ? ` Istruzioni applicate: ${r.instructionsDropped} risultati scartati perché vendono corsi.`
@@ -237,8 +250,11 @@ export function LeadsTab() {
         );
       } else if (r.created === 0 && r.duplicates === 0) {
         setNotice(
-          `Ricerca completata: ${r.fetched} risultati letti${webNote}, ${r.requestsFound} pertinenti, ` +
-            `nessuna nuova lead (le richieste trovate erano già in elenco). Prova a cambiare le parole chiave.` +
+          (r.webAnswers?.length
+            ? `Ricerca completata: risposta trovata (qui sotto)${webNote}, ${r.requestsFound} link pertinenti.`
+            : `Ricerca completata: ${r.fetched} risultati letti${webNote}, ${r.requestsFound} pertinenti, ` +
+              `nessuna nuova lead (le richieste trovate erano già in elenco). Prova a cambiare le parole chiave.`) +
+            queriesNote +
             instructionsNote +
             (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
@@ -249,6 +265,7 @@ export function LeadsTab() {
             `${r.created} nuove lead salvate` +
             (r.duplicates ? `, ${r.duplicates} già presenti` : "") +
             (r.llmUsed ? " — filtro AI attivo." : ".") +
+            queriesNote +
             instructionsNote +
             (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
@@ -387,6 +404,16 @@ export function LeadsTab() {
       </div>
       <ErrorNote message={error} />
       <SuccessNote message={notice} />
+      {answers.length > 0 && (
+        <div className="mt-3 rounded-2xl border border-violet-200 bg-violet-50 p-4">
+          <p className="text-xs font-bold uppercase tracking-wide text-violet-700">Risposta della ricerca</p>
+          {answers.map((a, i) => (
+            <p key={i} className="mt-1 text-sm leading-relaxed text-slate-800">
+              {a}
+            </p>
+          ))}
+        </div>
+      )}
 
       {/* --- Criteri di ricerca --- */}
       <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">

@@ -885,8 +885,10 @@ export async function refineWithLlm(
 // ---------------------------------------------------------------------------
 
 export const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
-/** Timeout per la singola query web. Le keyword girano in parallelo. */
+/** Timeout per la singola query web. Le query girano in parallelo. */
 export const TAVILY_TIMEOUT_MS = 8000;
+/** Timeout della query con risposta diretta (include_answer + advanced). */
+export const TAVILY_ANSWER_TIMEOUT_MS = 12000;
 export const TAVILY_MAX_RESULTS = 10;
 
 /** Lunghezza massima della query web (keyword + zona + istruzioni). */
@@ -909,6 +911,179 @@ export function tavilyQuery(
   const room = TAVILY_QUERY_MAX - base.length - 1;
   if (room < 20) return base.slice(0, TAVILY_QUERY_MAX).trim();
   return `${base} ${instr.slice(0, room)}`.trim();
+}
+
+// ---------------------------------------------------------------------------
+// Espansione delle query + domanda/descrizione → risposta diretta (standard)
+// ---------------------------------------------------------------------------
+// Standard della ricerca lead: vale sempre, anche senza "Istruzioni per la
+// ricerca". Vedi /home/team/shared/lead-search-query-expansion.md.
+
+/** Parole vuote / di richiesta: non identificano l'argomento della ricerca. */
+const QUERY_STOPWORDS = new Set([
+  "di", "del", "dello", "della", "dei", "degli", "delle",
+  "a", "al", "allo", "alla", "ai", "agli", "alle",
+  "da", "dal", "dallo", "dalla", "dai", "dagli", "dalle",
+  "in", "nel", "nello", "nella", "nei", "negli", "nelle",
+  "con", "su", "sul", "sullo", "sulla", "sui", "sugli", "sulle",
+  "per", "tra", "fra", "il", "lo", "la", "i", "gli", "le", "un", "uno", "una",
+  "e", "o", "che", "chi", "cosa", "come", "dove", "quando", "quale", "qual",
+  "cerco", "cercasi", "cercando", "cerca", "cercano", "ricerco", "vorrei", "voglio",
+  "vorremmo", "qualcuno", "qualcosa", "mi", "ti", "si", "ci", "ne", "ma", "se",
+  "non", "piu", "anche", "posso", "sapere", "sapete", "serve", "bisogno",
+  "consigli", "consigliarmi", "consigliate", "sono", "essere", "avere", "trovare",
+  "trovo", "conoscete", "esiste", "esistono", "dirmi", "quanto", "quanti",
+]);
+
+/** Termini troppo generici per valere da soli come query. */
+const QUERY_TOO_GENERIC = new Set([
+  "extension", "online", "professionale", "base", "avanzato", "avanzata", "corso", "corsi",
+  "formazione", "master", "lezione", "lezioni", "attestato", "certificato", "certificazione",
+]);
+
+/** Termini utili della keyword: token ≥3 caratteri, senza parole vuote né la località. */
+export function queryTerms(keyword: string, location?: string | null): string[] {
+  const locTokens = new Set(
+    norm(location ?? "")
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3),
+  );
+  const tokens = norm(keyword).split(/[^a-z0-9]+/).filter(Boolean);
+  const out: string[] = [];
+  for (const t of tokens) {
+    if (t.length < 3) continue;
+    if (QUERY_STOPWORDS.has(t)) continue;
+    if (locTokens.has(t)) continue;
+    if (out.includes(t)) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+/** Inizi di frase che rivelano una domanda ("chi cerca…", "dove posso…"). */
+const QUESTION_STARTERS = [
+  "chi", "cosa", "che cosa", "come", "dove", "quando", "quale", "qual e", "qual è",
+  "cerco qualcuno", "qualcuno che", "qualcuno sa", "sapete", "conoscete", "consigli",
+  "mi consigliate", "vorrei", "voglio", "esiste", "ci sono", "avete",
+];
+
+/**
+ * true se il testo è una DOMANDA o una DESCRIZIONE (→ risposta diretta Tavily):
+ * finisce con "?", comincia con chi/cosa/come/dove/quando/qual è/vorrei…, oppure
+ * è una frase di più di ~4 parole che contiene un verbo di richiesta.
+ */
+export function isQuestionQuery(text: string): boolean {
+  const raw = (text ?? "").trim();
+  if (!raw) return false;
+  const t = norm(raw);
+  if (raw.endsWith("?")) return true;
+  for (const q of QUESTION_STARTERS) {
+    if (t === q || t.startsWith(`${q} `)) return true;
+  }
+  if (
+    /\b(qualcuno che|qualcuno sa|dove posso|come posso|chi mi|dove trovo|chi conosce|vorrei (trovare|sapere|capire|iscrivermi))\b/.test(
+      t,
+    )
+  ) {
+    return true;
+  }
+  const words = t.split(/\s+/).filter((w) => /[a-z0-9]/.test(w));
+  if (words.length > 4 && findTerms(t, REQUEST_TERMS).length > 0) return true;
+  if (words.length > 6) return true;
+  return false;
+}
+
+/**
+ * Espansioni di una keyword: coppie di termini forti e termini singoli, da
+ * provare ACCANTO alla frase intera. "corso extension ciglia" → ["extension
+ * ciglia", "ciglia"]; "lash maker corso certificato" → ["lash maker",
+ * "maker certificato", "lash"]. Un termine generico da solo ("corso",
+ * "extension") non diventa mai una query.
+ */
+export function expandKeywordQueries(keyword: string, location?: string | null): string[] {
+  const terms = queryTerms(keyword, location).filter((t) => !GENERIC_FORMATION_TERMS.includes(t));
+  const out: string[] = [];
+  const add = (q: string) => {
+    const t = q.trim();
+    if (t && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
+  };
+  if (terms.length >= 3) {
+    for (let i = 0; i + 1 < terms.length && out.length < 3; i++) add(`${terms[i]} ${terms[i + 1]}`);
+  } else if (terms.length === 2) {
+    add(terms.join(" "));
+  }
+  for (const t of terms) {
+    if (out.length >= 3) break;
+    if (QUERY_TOO_GENERIC.has(t)) continue;
+    add(t);
+  }
+  return out;
+}
+
+/** Quante query web al massimo per una singola keyword (frase + espansioni). */
+export const TAVILY_MAX_QUERIES_PER_KEYWORD = 4;
+/** Quante query web in totale per una ricerca. */
+export const TAVILY_MAX_QUERIES = 8;
+
+export interface TavilyQueryPlanItem {
+  keyword: string;
+  query: string;
+  kind: "phrase" | "terms" | "question";
+  includeAnswer: boolean;
+  depth: "basic" | "advanced";
+}
+
+/**
+ * Piano delle query web: per ogni keyword la frase intera più le espansioni,
+ * oppure una sola query in linguaggio naturale (con risposta diretta) se la
+ * keyword è una domanda/descrizione. Tetto complessivo TAVILY_MAX_QUERIES.
+ */
+export function planTavilyQueries(
+  keywords: string[],
+  opts: { location?: string | null; instructions?: string | null } = {},
+): { queries: TavilyQueryPlanItem[]; capped: boolean } {
+  const location = opts.location ?? null;
+  const instructions = normalizeLeadInstructions(opts.instructions);
+  const planned: TavilyQueryPlanItem[] = [];
+  for (const keyword of keywords) {
+    const per: TavilyQueryPlanItem[] = [];
+    if (isQuestionQuery(keyword)) {
+      const loc = (location ?? "").trim();
+      const q = loc && !norm(keyword).includes(norm(loc)) ? `${keyword} ${loc}` : keyword;
+      per.push({
+        keyword,
+        query: q.slice(0, TAVILY_QUERY_MAX).trim(),
+        kind: "question",
+        includeAnswer: true,
+        depth: "advanced",
+      });
+    } else {
+      per.push({
+        keyword,
+        query: tavilyQuery(keyword, location, instructions),
+        kind: "phrase",
+        includeAnswer: false,
+        depth: "basic",
+      });
+      for (const term of expandKeywordQueries(keyword, location).slice(
+        0,
+        TAVILY_MAX_QUERIES_PER_KEYWORD - 1,
+      )) {
+        per.push({
+          keyword,
+          query: tavilyQuery(term, location, instructions),
+          kind: "terms",
+          includeAnswer: false,
+          depth: "basic",
+        });
+      }
+    }
+    for (const q of per) {
+      if (planned.length >= TAVILY_MAX_QUERIES) return { queries: planned, capped: true };
+      planned.push(q);
+    }
+  }
+  return { queries: planned, capped: false };
 }
 
 export interface RawTavilyResult {
@@ -938,11 +1113,16 @@ export function parseTavilyResponse(data: unknown): RawTavilyResult[] {
   return out;
 }
 
-async function fetchTavilyKeyword(
-  keyword: string,
-  location: string | null,
-  instructions: string | null = null,
-): Promise<{ results: RawTavilyResult[]; error?: string }> {
+/** Risposta diretta restituita da Tavily (include_answer) → testo pulito. */
+export function parseTavilyAnswer(data: unknown): string | undefined {
+  const a = (data as { answer?: unknown } | null)?.answer;
+  if (typeof a !== "string" || !a.trim()) return undefined;
+  return cleanAdText(a).replace(/\s+/g, " ").trim().slice(0, 1200);
+}
+
+async function fetchTavilyQuery(
+  item: TavilyQueryPlanItem,
+): Promise<{ results: RawTavilyResult[]; answer?: string; error?: string }> {
   const key = process.env.TAVILY_API_KEY;
   if (!key) return { results: [], error: "TAVILY_API_KEY non impostata" };
   try {
@@ -950,14 +1130,16 @@ async function fetchTavilyKeyword(
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
       body: JSON.stringify({
-        query: tavilyQuery(keyword, location, instructions),
+        query: item.query,
         max_results: TAVILY_MAX_RESULTS,
-        search_depth: "basic",
+        search_depth: item.depth,
+        ...(item.includeAnswer ? { include_answer: true } : {}),
       }),
-      signal: AbortSignal.timeout(TAVILY_TIMEOUT_MS),
+      signal: AbortSignal.timeout(item.includeAnswer ? TAVILY_ANSWER_TIMEOUT_MS : TAVILY_TIMEOUT_MS),
     });
     if (!res.ok) return { results: [], error: `HTTP ${res.status}` };
-    return { results: parseTavilyResponse(await res.json()) };
+    const data = await res.json();
+    return { results: parseTavilyResponse(data), answer: parseTavilyAnswer(data) };
   } catch (e) {
     return {
       results: [],
@@ -969,15 +1151,23 @@ async function fetchTavilyKeyword(
 export interface TavilyKeywordOutcome {
   keyword: string;
   query: string;
+  /** "phrase" | "terms" | "question" */
+  kind: string;
   results: number;
   kept: number;
   error?: string;
 }
 
+export interface TavilyAnswer {
+  keyword: string;
+  query: string;
+  answer: string;
+}
+
 export interface TavilyOutcome {
   /** true se almeno una query ha ricevuto risposta dall'API. */
   used: boolean;
-  /** Risultati web letti (tutte le keyword). */
+  /** Risultati web letti (tutte le query). */
   fetched: number;
   /** Risultati web tenuti dopo il gate di pertinenza e il dedup per URL. */
   kept: number;
@@ -989,12 +1179,19 @@ export interface TavilyOutcome {
   instructionsDropReasons: Record<string, number>;
   leads: DiscoveredLead[];
   perKeyword: TavilyKeywordOutcome[];
+  /** Query web effettivamente eseguite e se il tetto le ha tagliate. */
+  queriesRun: number;
+  queriesCapped: boolean;
+  /** Risposte dirette di Tavily (domande/descrizioni). */
+  answers: TavilyAnswer[];
   error?: string;
 }
 
 /**
- * Interroga Tavily per ogni keyword (in parallelo, così la ricerca non si
+ * Interroga Tavily per ogni keyword (query in parallelo, così la ricerca non si
  * allunga) e mappa i risultati in lead: titolo, url, estratto, località.
+ * Le keyword multi-parola vengono espanse (frase + termini/coppie); una domanda
+ * o descrizione diventa una query in linguaggio naturale con risposta diretta.
  * Tiene i filtri di pertinenza esistenti (relevanceGate), applica il filtro
  * delle "Istruzioni per la ricerca" (instructionGate) e deduplica per URL.
  * Non lancia mai: se Tavily fallisce o manca la chiave ritorna zero lead, e la
@@ -1017,25 +1214,30 @@ export async function searchTavilyLeads(
     instructionsDropReasons: {} as Record<string, number>,
     leads: [] as DiscoveredLead[],
     perKeyword: [] as TavilyKeywordOutcome[],
+    queriesRun: 0,
+    queriesCapped: false,
+    answers: [] as TavilyAnswer[],
   };
   if (!planned.length) return emptyOutcome;
-  const settled = await Promise.all(
-    planned.map((k) => fetchTavilyKeyword(k, location, instructions)),
-  );
+  const plan = planTavilyQueries(planned, { location, instructions });
+  if (!plan.queries.length) return emptyOutcome;
+  const settled = await Promise.all(plan.queries.map((q) => fetchTavilyQuery(q)));
   const seen = new Set<string>();
   const leads: DiscoveredLead[] = [];
   const perKeyword: TavilyKeywordOutcome[] = [];
+  const answers: TavilyAnswer[] = [];
   const dropReasons: Record<string, number> = {};
   let droppedByInstructions = 0;
   let fetched = 0;
   let used = false;
   let firstError: string | undefined;
 
-  planned.forEach((keyword, i) => {
+  plan.queries.forEach((item, i) => {
     const r = settled[i];
     const outcome: TavilyKeywordOutcome = {
-      keyword,
-      query: tavilyQuery(keyword, location, instructions),
+      keyword: item.keyword,
+      query: item.query,
+      kind: item.kind,
       results: r.results.length,
       kept: 0,
     };
@@ -1045,30 +1247,34 @@ export async function searchTavilyLeads(
     } else {
       used = true;
     }
-    for (const item of r.results) {
+    if (r.answer) answers.push({ keyword: item.keyword, query: item.query, answer: r.answer });
+    for (const item2 of r.results) {
       fetched += 1;
-      if (seen.has(item.url)) continue;
-      const rel = relevanceGate({ title: item.title, description: item.content }, keyword);
+      if (seen.has(item2.url)) continue;
+      const rel = relevanceGate({ title: item2.title, description: item2.content }, item.keyword);
       if (!rel.keep) continue;
-      const ig = instructionGate({ title: item.title, description: item.content, url: item.url }, instrState);
+      const ig = instructionGate(
+        { title: item2.title, description: item2.content, url: item2.url },
+        instrState,
+      );
       if (!ig.keep) {
         droppedByInstructions += 1;
         dropReasons[ig.reason] = (dropReasons[ig.reason] ?? 0) + 1;
         if (process.env.STUDIO_LEADS_DEBUG === "1") {
-          console.log("lead instructions drop (web):", item.url, "|", ig.reason, "|", item.title.slice(0, 60));
+          console.log("lead instructions drop (web):", item2.url, "|", ig.reason, "|", item2.title.slice(0, 60));
         }
         continue;
       }
-      seen.add(item.url);
+      seen.add(item2.url);
       leads.push({
         source: "tavily",
-        source_url: item.url,
-        title: item.title,
-        description: item.content,
+        source_url: item2.url,
+        title: item2.title,
+        description: item2.content,
         // Tavily non restituisce la località: è quella usata nella query.
         location,
         price: null,
-        matched_keyword: keyword,
+        matched_keyword: item.keyword,
       });
       outcome.kept += 1;
     }
@@ -1084,6 +1290,9 @@ export async function searchTavilyLeads(
     instructionsDropReasons: dropReasons,
     leads,
     perKeyword,
+    queriesRun: plan.queries.length,
+    queriesCapped: plan.capped,
+    answers,
     ...(used ? {} : { error: firstError }),
   };
 }
@@ -1108,6 +1317,8 @@ export interface KeywordOutcome {
   status: number | null;
   parsed: number;
   kept: number;
+  /** Termini singoli/coppie provati quando la frase non ha dato lead. */
+  tried?: string[];
   error?: string;
 }
 
@@ -1142,6 +1353,11 @@ export interface SearchOutcome {
   instructionsDropped: number;
   /** Motivi degli scarti (motivo → numero), per verifica. */
   instructionsDropReasons: Record<string, number>;
+  /** Query web eseguite (frase + termini, o domanda) e se il tetto le ha tagliate. */
+  webQueries: number;
+  webQueriesCapped: boolean;
+  /** Risposte dirette della ricerca web (domande/descrizioni). */
+  webAnswers: string[];
 }
 
 const BLOCK_MARKERS = ["access denied", "captcha", "are you a robot", "cf-challenge"];
@@ -1196,19 +1412,16 @@ export async function searchSubitoLeads(
     instructions,
   });
 
-  for (const keyword of planned) {
-    // Il timeout di questa keyword non può sforare il budget complessivo.
-    const remaining = SUBITO_SEARCH_BUDGET_MS - (Date.now() - startedAt);
-    if (remaining < 1000) {
-      partial = true;
-      break;
-    }
-    const timeoutMs = Math.min(SUBITO_FETCH_TIMEOUT_MS, remaining);
-    const url = subitoSearchUrl(keyword);
-    const outcome: KeywordOutcome = { keyword, url, status: null, parsed: 0, kept: 0 };
+  // Una query su Subito.it: fetch, parse, gate di pertinenza + istruzioni.
+  const runSubitoQuery = async (
+    query: string,
+    matchedKeyword: string,
+    timeoutMs: number,
+    outcome: KeywordOutcome,
+  ): Promise<number> => {
     let ads: RawSubitoAd[] | null = null;
     try {
-      const res = await fetch(url, {
+      const res = await fetch(subitoSearchUrl(query), {
         headers: SUBITO_HEADERS,
         redirect: "follow",
         signal: AbortSignal.timeout(timeoutMs),
@@ -1233,38 +1446,70 @@ export async function searchSubitoLeads(
     } catch (e) {
       outcome.error = e instanceof Error && e.name === "TimeoutError" ? "timeout" : "errore di rete";
     }
+    if (!ads) return 0;
+    outcome.parsed += ads.length;
+    fetched += ads.length;
+    let kept = 0;
+    for (const ad of ads) {
+      if (seen.has(ad.url)) continue;
+      if (locFilter && !norm(ad.location ?? "").includes(locFilter)) continue;
+      const cls = classifySubitoAd(ad, matchedKeyword);
+      if (cls.keep && process.env.STUDIO_LEADS_DEBUG === "1") {
+        console.log("lead keep:", ad.url, "|", cls.reason, "|", ad.title.slice(0, 60));
+      }
+      if (!cls.keep) continue;
+      const ig = instructionGate({ title: ad.title, description: ad.description, url: ad.url }, instrState);
+      if (!ig.keep) {
+        droppedByInstructions += 1;
+        dropReasons[ig.reason] = (dropReasons[ig.reason] ?? 0) + 1;
+        if (process.env.STUDIO_LEADS_DEBUG === "1") {
+          console.log("lead instructions drop (subito):", ad.url, "|", ig.reason, "|", ad.title.slice(0, 60));
+        }
+        continue;
+      }
+      seen.add(ad.url);
+      candidates.push({
+        source: "subito",
+        source_url: ad.url,
+        title: ad.title,
+        description: ad.description,
+        location: ad.location,
+        price: ad.price,
+        matched_keyword: matchedKeyword,
+      });
+      outcome.kept += 1;
+      kept += 1;
+    }
+    return kept;
+  };
 
-    if (ads) {
-      outcome.parsed = ads.length;
-      fetched += ads.length;
-      for (const ad of ads) {
-        if (seen.has(ad.url)) continue;
-        if (locFilter && !norm(ad.location ?? "").includes(locFilter)) continue;
-        const cls = classifySubitoAd(ad, keyword);
-        if (cls.keep && process.env.STUDIO_LEADS_DEBUG === "1") {
-          console.log("lead keep:", ad.url, "|", cls.reason, "|", ad.title.slice(0, 60));
+  for (const keyword of planned) {
+    // Il timeout di questa keyword non può sforare il budget complessivo.
+    const remaining = SUBITO_SEARCH_BUDGET_MS - (Date.now() - startedAt);
+    if (remaining < 1000) {
+      partial = true;
+      break;
+    }
+    const outcome: KeywordOutcome = {
+      keyword,
+      url: subitoSearchUrl(keyword),
+      status: null,
+      parsed: 0,
+      kept: 0,
+    };
+    await runSubitoQuery(keyword, keyword, Math.min(SUBITO_FETCH_TIMEOUT_MS, remaining), outcome);
+    // Espansione (standard): se la frase non ha dato lead, si provano i termini
+    // singoli / le coppie della keyword, dentro lo stesso budget di tempo.
+    if (outcome.kept === 0 && !blocked) {
+      for (const term of expandKeywordQueries(keyword, opts.location ?? null).slice(0, 2)) {
+        const left = SUBITO_SEARCH_BUDGET_MS - (Date.now() - startedAt);
+        if (left < 1500) {
+          partial = true;
+          break;
         }
-        if (!cls.keep) continue;
-        const ig = instructionGate({ title: ad.title, description: ad.description, url: ad.url }, instrState);
-        if (!ig.keep) {
-          droppedByInstructions += 1;
-          dropReasons[ig.reason] = (dropReasons[ig.reason] ?? 0) + 1;
-          if (process.env.STUDIO_LEADS_DEBUG === "1") {
-            console.log("lead instructions drop (subito):", ad.url, "|", ig.reason, "|", ad.title.slice(0, 60));
-          }
-          continue;
-        }
-        seen.add(ad.url);
-        candidates.push({
-          source: "subito",
-          source_url: ad.url,
-          title: ad.title,
-          description: ad.description,
-          location: ad.location,
-          price: ad.price,
-          matched_keyword: keyword,
-        });
-        outcome.kept += 1;
+        outcome.tried = [...(outcome.tried ?? []), term];
+        const got = await runSubitoQuery(term, keyword, Math.min(SUBITO_FETCH_TIMEOUT_MS, left), outcome);
+        if (got > 0) break;
       }
     }
     perKeyword.push(outcome);
@@ -1333,5 +1578,9 @@ export async function searchSubitoLeads(
     instructionsApplied: instrState.active,
     instructionsDropped: droppedByInstructions,
     instructionsDropReasons: dropReasons,
+    // Espansione query + risposta diretta della ricerca web.
+    webQueries: web.queriesRun,
+    webQueriesCapped: web.queriesCapped,
+    webAnswers: web.answers.map((a) => a.answer),
   };
 }
