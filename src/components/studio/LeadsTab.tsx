@@ -51,6 +51,7 @@ function waNumber(contact: string | null | undefined): string | null {
 interface LeadSettings {
   keywords: string[];
   location: string | null;
+  instructions: string | null;
 }
 
 interface SearchResponse {
@@ -71,6 +72,10 @@ interface SearchResponse {
   webFetched?: number;
   webKept?: number;
   webError?: string | null;
+  /** "Istruzioni per la ricerca": applicate e risultati scartati (venditori). */
+  instructionsApplied?: boolean;
+  instructionsDropped?: number;
+  instructionsDropReasons?: Record<string, number>;
   perKeyword: { keyword: string; url: string; status: number | null; parsed: number; kept: number; error?: string }[];
 }
 
@@ -119,6 +124,7 @@ export function LeadsTab() {
   const [notice, setNotice] = useState("");
   const [keywordsText, setKeywordsText] = useState("");
   const [location, setLocation] = useState("");
+  const [instructions, setInstructions] = useState("");
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [busySettings, setBusySettings] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -157,6 +163,7 @@ export function LeadsTab() {
       .then((d) => {
         setKeywordsText(d.settings.keywords.join("\n"));
         setLocation(d.settings.location ?? "");
+        setInstructions(d.settings.instructions ?? "");
       })
       .catch((e) => setError((e as Error).message));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -175,7 +182,11 @@ export function LeadsTab() {
     try {
       await api("/api/studio/leads/settings", {
         method: "PUT",
-        body: { keywords: keywords(), location: location.trim() || null },
+        body: {
+          keywords: keywords(),
+          location: location.trim() || null,
+          instructions: instructions.trim() || null,
+        },
       });
       setSettingsSaved(true);
       setTimeout(() => setSettingsSaved(false), 2500);
@@ -197,7 +208,11 @@ export function LeadsTab() {
     try {
       const r = await api<SearchResponse>("/api/studio/leads/search", {
         method: "POST",
-        body: { keywords: keywords(), location: location.trim() || null },
+        body: {
+          keywords: keywords(),
+          location: location.trim() || null,
+          instructions: instructions.trim() || null,
+        },
       });
       // La ricerca ha un tetto di tempo/keyword: se è stata tagliata lo diciamo,
       // così il titolare sa che può ripetere per completare le altre keyword.
@@ -209,6 +224,13 @@ export function LeadsTab() {
         : r.webError
           ? " La ricerca web non è disponibile in questo momento: risultati solo da Subito.it."
           : "";
+      // Le istruzioni del titolare: diciamo che sono state usate e quanti
+      // risultati sono stati scartati perché vendono corsi.
+      const instructionsNote = r.instructionsApplied
+        ? r.instructionsDropped
+          ? ` Istruzioni applicate: ${r.instructionsDropped} risultati scartati perché vendono corsi.`
+          : " Istruzioni applicate alla ricerca."
+        : "";
       if (r.blocked && r.created === 0 && r.duplicates === 0 && !r.webUsed) {
         setNotice(
           `Ricerca non disponibile: ${r.blockedReason ?? "fonte bloccata."} Nel frattempo puoi aggiungere la lead a mano con "Aggiungi manuale".`,
@@ -217,6 +239,7 @@ export function LeadsTab() {
         setNotice(
           `Ricerca completata: ${r.fetched} risultati letti${webNote}, ${r.requestsFound} pertinenti, ` +
             `nessuna nuova lead (le richieste trovate erano già in elenco). Prova a cambiare le parole chiave.` +
+            instructionsNote +
             (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
         );
@@ -226,6 +249,7 @@ export function LeadsTab() {
             `${r.created} nuove lead salvate` +
             (r.duplicates ? `, ${r.duplicates} già presenti` : "") +
             (r.llmUsed ? " — filtro AI attivo." : ".") +
+            instructionsNote +
             (r.blocked ? ` Subito.it ha rifiutato la richiesta: ${r.blockedReason ?? "fonte bloccata."}` : "") +
             partialNote,
         );
@@ -395,6 +419,21 @@ export function LeadsTab() {
               La zona è un filtro sul testo della località dell’annuncio (lascia vuoto per tutta Italia).
             </p>
           </div>
+        </div>
+        <div className="mt-3">
+          <Field label="Istruzioni per la ricerca">
+            <textarea
+              className={`${inputCls} h-24`}
+              value={instructions}
+              onChange={(e) => setInstructions(e.target.value)}
+              maxLength={600}
+              placeholder="Es. Cerco persone che vogliono comprare un corso di extension ciglia, non scuole o academy che vendono corsi."
+            />
+          </Field>
+          <p className="mt-1 text-xs text-slate-500">
+            Facoltative: scrivi in parole tue che tipo di lead vuoi. Le istruzioni vengono usate nella ricerca web e
+            per scartare i risultati che vendono corsi (scuole, academy, cataloghi). Vengono salvate con i criteri.
+          </p>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <Btn onClick={runSearch} disabled={searching}>
